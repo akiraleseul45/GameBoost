@@ -2565,6 +2565,7 @@ $form.Add_Load({
         if ($w -gt $wa.Width) { $w = $wa.Width }
         $form.Size = New-Object System.Drawing.Size($w, $h)
         $form.Location = New-Object System.Drawing.Point(($wa.X + [int](($wa.Width - $w) / 2)), ($wa.Y + [int](($wa.Height - $h) / 2)))
+        $Script:FormNormalSize = $form.Size
     } catch {}
 })
 $form.FormBorderStyle = "FixedSingle"
@@ -17489,6 +17490,8 @@ $monTimer.Add_Tick({ Take-Sample })
 # Clic gauche sur l'icone : ouvre GameBoost (clic droit : menu rapide)
 $tray.Add_MouseClick({ param($s, $e) if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) { Open-GBMainFromTray 'clic sur l''icone' } })
 $Script:OpeningFront = (-not $Minimized)
+# Taille normale de la fenetre, retenue pour la retablir apres une reduction (voir Show-GBMainFront)
+$form.Add_Resize({ if ($form.WindowState -eq "Normal" -and $form.Width -ge 400 -and $form.Height -ge 300) { $Script:FormNormalSize = $form.Size } })
 $form.Add_Resize({
     if ($form.WindowState -ne "Minimized") { return }
     if ($Script:OpeningFront) { return }   # ouverture : la fenetre doit s'afficher, pas partir pres de l'horloge
@@ -17521,8 +17524,11 @@ function Open-GBMainFromTray([string]$From = 'icone') {
 }
 # Ouverture normale : fenetre visible, restauree et au premier plan (lancement depuis GameBoost.exe, le .bat ou un raccourci)
 function Show-GBMainFront {
-    $form.WindowState = "Normal"
+    # Fenetre reduite puis cachee (lancement avec Windows, reduction) : Windows lui garde la taille d'une fenetre
+    # reduite (une simple barre de titre). On l'affiche d'abord, puis on la remet a sa vraie taille.
     if (-not $form.Visible) { $form.Show() }
+    $form.WindowState = "Normal"
+    if ($Script:FormNormalSize -and ($form.Width -lt 400 -or $form.Height -lt 300)) { $form.Size = $Script:FormNormalSize }
     # Fenetre restee sur un ecran eteint / detache (ou debranche) : ramenee au milieu de l'ecran de la souris
     try {
         $b = $form.Bounds; $seen = $false
