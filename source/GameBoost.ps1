@@ -3689,6 +3689,31 @@ function Invoke-StandbyPurge($reason) {
     }
 }
 
+# Nettoyage complet de la RAM en un clic : memoire de travail de tous les programmes (sauf les jeux en cours,
+# pour ne pas les faire saccader) + memoire en attente (standby). Renvoie un texte court pour l'interface.
+function Invoke-GBFullRamClean {
+    $before = Get-FreeMemKo
+    $n = 0
+    if ($Script:NativeOK) {
+        $gset = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        try { foreach ($g in @(Get-GameProcesses)) { [void]$gset.Add([string]$g.ProcessName) } } catch {}
+        foreach ($p in [System.Diagnostics.Process]::GetProcesses()) {
+            if ($p.Id -gt 4 -and -not $gset.Contains($p.ProcessName)) { try { if ([GBNative]::EmptyWorkingSet($p.Handle)) { $n++ } } catch {} }
+            $p.Dispose()
+        }
+    }
+    $sb = $false; try { $sb = [bool](Invoke-StandbyPurge "nettoyage complet") } catch {}
+    $after = Get-FreeMemKo
+    if (-not $Script:NativeOK -and -not $sb) { Log "Nettoyage de la RAM impossible (fonction Windows bloquee par l'antivirus ?)"; return "Nettoyage impossible" }
+    $txt = "RAM nettoyee"
+    if ($null -ne $before -and $null -ne $after) {
+        $gain = [math]::Max(0, ($after - $before) / 1MB)
+        $txt = "RAM nettoyee : +" + $gain.ToString("0.0") + " Go libres"
+    }
+    Log ($txt + " (" + $n + " programmes, memoire en attente " + $(if ($sb) { "videe" } else { "non videe" }) + ")")
+    return $txt
+}
+
 function Check-Standby {
     if ($Script:MeasureOnlySession) { return }
     if (((Get-Date) - $Script:LastPurge).TotalSeconds -lt [int]$Script:Config.PurgeInterval) { return }
@@ -16014,6 +16039,7 @@ function Register-GBCoreActions {
     Register-GBAction -Id 'level.up' -Label 'Niveau gaming : un cran plus fort' -Menu 'Performances' -Order 300 -Run { Step-GBGameLevel 1 }
     Register-GBAction -Id 'level.down' -Label 'Niveau gaming : un cran plus doux' -Menu 'Performances' -Order 300 -Run { Step-GBGameLevel (-1) }
     Register-GBAction -Id 'level.reco' -Label 'Reglages recommandes' -Menu 'Performances' -Order 300 -Run { if (-not (Invoke-GBClick $btnReco)) { Log "Reglages recommandes indisponibles" } }
+    Register-GBAction -Id 'ram.clean' -Label 'Nettoyer toute la RAM maintenant' -Menu 'Performances' -Order 400 -Run { $m = Invoke-GBFullRamClean; try { $tray.ShowBalloonTip(2500, "GameBoost", $m, [System.Windows.Forms.ToolTipIcon]::Info) } catch {} }
     Register-GBAction -Id 'ram.purge' -Label 'Vider la RAM en attente maintenant' -Menu 'Performances' -Order 400 -Run {
         $ok = Invoke-StandbyPurge "vidage manuel"
         if (-not $ok) {
@@ -17243,7 +17269,17 @@ function Build-GBTrayPanel {
     $bt = $(if ($Script:Boosted) { "ARRETER LE BOOST" } else { "BOOST" })
     $bb = New-GBTrayBtn $p $bt $L $y $IW 42 $(if ($Script:Boosted) { $cRed } else { $cGreen }) { Switch-BoostManual }
     $bb.Font = $fontBold
-    $y += 54
+    $y += 50
+
+    # Nettoyer la RAM : tous les programmes + memoire en attente, le resultat reste affiche 20 s sur le bouton
+    $rt = "NETTOYER LA RAM"
+    if ($Script:TrayRamMsg -and $Script:TrayRamAt -and ((Get-Date) - $Script:TrayRamAt).TotalSeconds -lt 20) { $rt = $Script:TrayRamMsg }
+    $rb = New-GBTrayBtn $p $rt $L $y $IW 34 $acc {
+        $Script:TrayRamMsg = Invoke-GBFullRamClean; $Script:TrayRamAt = Get-Date
+        try { Take-Sample } catch {}
+    }
+    try { if ($tip) { $tip.SetToolTip($rb, "Vide la memoire de tous les programmes (sauf le jeu en cours) et la memoire en attente de Windows.") } } catch {}
+    $y += 46
 
     # Luminosite : un curseur par ecran reglable
     New-GBTrayHead $p "LUMINOSITE" $y; $y += 20
@@ -19150,7 +19186,7 @@ $Script:SearchNeeds = @(
     @{ P = 'discord|ne pas fermer|garder ouvert|ferme mes|ferme pas|liste blanche'; Why = "Choisir ce que le boost ferme ou garde ouvert."; To = @('set.close', 'set.services') },
     @{ P = 'pilote|driver|nvidia|radeon|mise a jour|maj\b'; Why = "Pilotes et mises a jour du materiel."; To = @('tools.drivers', 'gpu.settings') },
     @{ P = 'pub|telemetr|confidential|bloatware|preinstall|espion|vie privee'; Why = "Windows plus propre : confidentialite, pubs et applis preinstallees."; To = @('tools.wincfg') },
-    @{ P = '\bram\b|memoire'; Why = "Memoire : la vider maintenant, ou regler l'anti-saccades."; To = @('ram.purge', 'set.standby') },
+    @{ P = '\bram\b|memoire'; Why = "Memoire : la vider maintenant, ou regler l'anti-saccades."; To = @('ram.clean', 'ram.purge', 'set.standby') },
     @{ P = 'aide|conseil|comprend|quoi faire|sais pas|perdu'; Why = "Besoin d'aide : le diagnostic explique ce qui freine le PC, le rapport sert a demander conseil."; To = @('tools.diag', 'help.report', 'level.reco') },
     @{ P = 'theme|couleur|apparence|trop compliqu|plus simple|interface|look'; Why = "Changer d'interface : NEXUS (complet), ARENA (gaming) ou PURE (simple)."; To = @('fn.edition') },
     @{ P = 'ajout.*jeu|nouveau jeu|mon jeu.*(pas|manque)|bibliotheque'; Why = "Ajouter un jeu pour que le boost le reconnaisse."; To = @('games.add', 'games.hub') },
