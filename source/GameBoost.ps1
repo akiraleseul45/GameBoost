@@ -11734,22 +11734,279 @@ function Show-DeepUninstall {
 # 1. on choisit un disque, 2. GameBoost montre tout ce qu'on peut y liberer (avec la taille de chaque chose),
 # 3. on choisit quoi supprimer (programmes : desinstallation profonde ; fichiers : liste a cocher).
 # Rien n'est supprime sans une confirmation ; les fichiers personnels vont dans la Corbeille par defaut.
+# Analyseur rapide des disques (C#), compile a la premiere ouverture de Liberer de l'espace
+$Script:GBSpaceSrc = @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Text;
+
+// Analyse rapide des disques pour "Liberer de l'espace" (le meme travail en PowerShell prend 5 a 10 fois plus de temps).
+public class GBSpaceCtl {
+    public volatile bool Cancel;
+    public volatile string Status = "";
+}
+
+public class GBSpaceItem {
+    public string Path;
+    public long Size;
+    public DateTime Date;
+    public bool IsDir;
+}
+
+public static class GBSpace {
+    const FileAttributes OnlineOnly = (FileAttributes)0x441000;   // RecallOnDataAccess | RecallOnOpen | Offline (OneDrive...)
+
+    static HashSet<string> Set(string[] a) {
+        var h = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (a != null) foreach (var s in a) if (!string.IsNullOrEmpty(s)) h.Add(s.TrimEnd('\\'));
+        return h;
+    }
+    static bool IsReparse(FileSystemInfo i) { return (i.Attributes & FileAttributes.ReparsePoint) != 0; }
+
+    // Taille d'un dossier ; skip = dossiers d'autres programmes a ne pas compter (ex. les jeux dans Steam)
+    public static long DirSize(string root, string[] skip, GBSpaceCtl c) {
+        long s = 0;
+        if (string.IsNullOrEmpty(root)) return 0;
+        var sk = Set(skip);
+        string top = root.TrimEnd('\\');
+        if (top.Length == 2) top += "\\";
+        try { if (!Directory.Exists(top)) return 0; } catch { return 0; }
+        var st = new Stack<DirectoryInfo>(); st.Push(new DirectoryInfo(top));
+        while (st.Count > 0) {
+            if (c != null && c.Cancel) break;
+            var d = st.Pop();
+            try {
+                foreach (var e in d.EnumerateFileSystemInfos()) {
+                    var fi = e as FileInfo;
+                    if (fi != null) { s += fi.Length; continue; }
+                    if (IsReparse(e)) continue;
+                    if (sk.Count > 0 && sk.Contains(e.FullName.TrimEnd('\\'))) continue;
+                    st.Push((DirectoryInfo)e);
+                }
+            } catch { }
+        }
+        return s;
+    }
+
+    // Cible de nettoyage : fichier, dossier entier, ou fichiers d'un dossier selon un filtre (thumbcache_*.db)
+    public static long TargetSize(string path, string filter, GBSpaceCtl c) {
+        try {
+            if (File.Exists(path)) return new FileInfo(path).Length;
+            if (!Directory.Exists(path)) return 0;
+            if (string.IsNullOrEmpty(filter)) return DirSize(path, null, c);
+            long s = 0;
+            foreach (var f in new DirectoryInfo(path).EnumerateFiles(filter)) s += f.Length;
+            return s;
+        } catch { return 0; }
+    }
+
+    // Telechargements : un element par fichier ou dossier du premier niveau, date = la plus recente de tout son contenu
+    public static List<GBSpaceItem> OldEntries(string dir, DateTime limit, GBSpaceCtl c) {
+        var res = new List<GBSpaceItem>();
+        try {
+            foreach (var e in new DirectoryInfo(dir).EnumerateFileSystemInfos()) {
+                if (c != null && c.Cancel) break;
+                try {
+                    if (string.Equals(e.Name, "desktop.ini", StringComparison.OrdinalIgnoreCase)) continue;
+                    DateTime dt = e.LastWriteTime; if (e.CreationTime > dt) dt = e.CreationTime;
+                    long sz = 0; bool isDir = e is DirectoryInfo;
+                    if (isDir) {
+                        if (IsReparse(e)) continue;
+                        var st = new Stack<DirectoryInfo>(); st.Push((DirectoryInfo)e);
+                        while (st.Count > 0) {
+                            var d = st.Pop();
+                            try {
+                                foreach (var x in d.EnumerateFileSystemInfos()) {
+                                    if (x.LastWriteTime > dt) dt = x.LastWriteTime;
+                                    if (x.CreationTime > dt) dt = x.CreationTime;
+                                    var fi = x as FileInfo;
+                                    if (fi != null) sz += fi.Length; else if (!IsReparse(x)) st.Push((DirectoryInfo)x);
+                                }
+                            } catch { }
+                        }
+                    } else sz = ((FileInfo)e).Length;
+                    if (dt < limit && sz > 0) res.Add(new GBSpaceItem { Path = e.FullName, Size = sz, Date = dt, IsDir = isDir });
+                } catch { }
+            }
+        } catch { }
+        res.Sort((a, b) => b.Size.CompareTo(a.Size));
+        return res;
+    }
+
+    // Empreinte d'un dossier de programme : change quand on y ajoute, enleve ou remplace des fichiers (mise a jour, desinstallation)
+    public static string DirSig(string dir) {
+        try {
+            var di = new DirectoryInfo(dir);
+            if (!di.Exists) return "absent";
+            long h = di.LastWriteTimeUtc.Ticks; int n = 0;
+            foreach (var e in di.EnumerateFileSystemInfos()) {
+                n++;
+                h = h * 31 + e.LastWriteTimeUtc.Ticks + StringComparer.OrdinalIgnoreCase.GetHashCode(e.Name);
+                var fi = e as FileInfo; if (fi != null) h = h * 31 + fi.Length;
+                else if (!IsReparse(e)) { try { foreach (var x in ((DirectoryInfo)e).EnumerateFileSystemInfos()) { h = h * 31 + x.LastWriteTimeUtc.Ticks; var f2 = x as FileInfo; if (f2 != null) h += f2.Length; } } catch { } }
+            }
+            return n + ":" + h.ToString("x");
+        } catch { return ""; }
+    }
+}
+
+// Gros fichiers : la liste des dossiers parcourus est gardee avec leur date de modification.
+// Ajouter, supprimer ou renommer un fichier change la date de son dossier : a la verification on ne relit que ces dossiers-la.
+public class GBBigScan {
+    public long Min = 500L * 1024 * 1024;
+    public HashSet<string> Exts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    public HashSet<string> Exclude = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    public HashSet<string> SkipDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);   // dossiers deja listes ailleurs (Telechargements)
+    public HashSet<string> SkipFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    public string[] Roots = new string[0];
+    public double Seconds = 150;
+    public bool Partial;
+    public int DirsChecked, DirsRead;
+    Dictionary<string, long> _dirs = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);   // dossier -> date (UTC)
+    Dictionary<string, List<GBSpaceItem>> _files = new Dictionary<string, List<GBSpaceItem>>(StringComparer.OrdinalIgnoreCase);
+    static readonly System.Text.RegularExpressions.Regex Installer = new System.Text.RegularExpressions.Regex("setup|install|redist|update|patch|_x64|_x86", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+    public void SetLists(string[] exts, string[] exclude, string[] skipDirs, string[] skipFiles) {
+        Exts.Clear(); if (exts != null) foreach (var x in exts) Exts.Add(x);
+        Exclude.Clear(); if (exclude != null) foreach (var x in exclude) if (!string.IsNullOrEmpty(x)) Exclude.Add(x.TrimEnd('\\'));
+        SkipDirs.Clear(); if (skipDirs != null) foreach (var x in skipDirs) if (!string.IsNullOrEmpty(x)) SkipDirs.Add(x.TrimEnd('\\'));
+        SkipFiles.Clear(); if (skipFiles != null) foreach (var x in skipFiles) if (!string.IsNullOrEmpty(x)) SkipFiles.Add(x);
+    }
+    static string Norm(string r) { r = r.TrimEnd('\\'); if (r.Length == 2) r += "\\"; return r; }
+    bool SkipDir(DirectoryInfo d) {
+        string nm = d.Name;
+        if (nm.StartsWith("$") || nm.Equals("System Volume Information", StringComparison.OrdinalIgnoreCase) || nm.Equals("WindowsApps", StringComparison.OrdinalIgnoreCase) ||
+            nm.Equals("Config.Msi", StringComparison.OrdinalIgnoreCase) || nm.Equals("Recovery", StringComparison.OrdinalIgnoreCase)) return true;
+        if ((d.Attributes & FileAttributes.ReparsePoint) != 0) return true;
+        string f = d.FullName.TrimEnd('\\');
+        return Exclude.Contains(f) || SkipDirs.Contains(f);
+    }
+
+    // Lit UN dossier : ses gros fichiers et ses sous-dossiers ; renvoie les sous-dossiers a parcourir
+    List<DirectoryInfo> ReadDir(DirectoryInfo d) {
+        var subs = new List<DirectoryInfo>();
+        var cand = new List<GBSpaceItem>(); var exes = new List<GBSpaceItem>(); bool hasDll = false;
+        DirsRead++;
+        try {
+            foreach (var e in d.EnumerateFileSystemInfos()) {
+                var fi = e as FileInfo;
+                if (fi == null) { var sd = (DirectoryInfo)e; if (!SkipDir(sd)) subs.Add(sd); continue; }
+                string ext = fi.Extension;
+                if (!hasDll && string.Equals(ext, ".dll", StringComparison.OrdinalIgnoreCase)) hasDll = true;
+                if (fi.Length < Min || !Exts.Contains(ext)) continue;
+                if ((fi.Attributes & (FileAttributes)0x441000) != 0) continue;
+                if (SkipFiles.Contains(fi.FullName)) continue;
+                var it = new GBSpaceItem { Path = fi.FullName, Size = fi.Length, Date = fi.LastWriteTime };
+                if ((ext.Equals(".exe", StringComparison.OrdinalIgnoreCase) || ext.Equals(".msi", StringComparison.OrdinalIgnoreCase)) && !Installer.IsMatch(fi.Name)) exes.Add(it);
+                else cand.Add(it);
+            }
+            _dirs[d.FullName.TrimEnd('\\')] = d.LastWriteTimeUtc.Ticks;
+        } catch { }
+        if (!hasDll) cand.AddRange(exes);   // executable a cote de ses DLL = programme portable ou jeu : pas un fichier a supprimer
+        string key = d.FullName.TrimEnd('\\');
+        if (cand.Count > 0) _files[key] = cand; else _files.Remove(key);
+        return subs;
+    }
+    void Walk(IEnumerable<DirectoryInfo> start, GBSpaceCtl c, DateTime deadline) {
+        var st = new Stack<DirectoryInfo>(start);
+        while (st.Count > 0) {
+            if (c != null && c.Cancel) { Partial = true; return; }
+            if (DateTime.Now > deadline) { Partial = true; return; }
+            var d = st.Pop();
+            if (c != null && (DirsRead % 300) == 0) c.Status = "Gros fichiers : " + d.FullName;
+            foreach (var s in ReadDir(d)) st.Push(s);
+        }
+    }
+
+    public void Full(GBSpaceCtl c) {
+        _dirs.Clear(); _files.Clear(); Partial = false; DirsRead = 0;
+        var start = new List<DirectoryInfo>();
+        foreach (var r in Roots) { try { var di = new DirectoryInfo(Norm(r)); if (di.Exists) start.Add(di); } catch { } }
+        Walk(start, c, DateTime.Now.AddSeconds(Seconds));
+    }
+
+    // Verification : seulement les dossiers dont la date a change, et les nouveaux dossiers qu'ils contiennent
+    public void Check(GBSpaceCtl c) {
+        Partial = false; DirsRead = 0; DirsChecked = 0;
+        var deadline = DateTime.Now.AddSeconds(Seconds);
+        var keys = new List<string>(_dirs.Keys);
+        foreach (var k in keys) {
+            if (c != null && c.Cancel) { Partial = true; return; }
+            DirsChecked++;
+            if (c != null && (DirsChecked % 2000) == 0) c.Status = "Verification : " + DirsChecked + " dossiers...";
+            long old; if (!_dirs.TryGetValue(k, out old)) continue;
+            var di = new DirectoryInfo(Norm(k));
+            bool gone; long now = 0;
+            try { gone = !di.Exists || SkipDir(di); if (!gone) now = di.LastWriteTimeUtc.Ticks; } catch { gone = true; }
+            if (gone) { _dirs.Remove(k); _files.Remove(k); continue; }
+            if (now == old) continue;
+            var subs = ReadDir(di);
+            var fresh = new List<DirectoryInfo>();
+            foreach (var s in subs) if (!_dirs.ContainsKey(s.FullName.TrimEnd('\\'))) fresh.Add(s);
+            Walk(fresh, c, deadline);
+            if (Partial) return;
+        }
+        // Fichiers deja trouves : toujours la, meme taille ?
+        foreach (var k in new List<string>(_files.Keys)) {
+            var l = _files[k]; var keep = new List<GBSpaceItem>();
+            foreach (var it in l) { try { var fi = new FileInfo(it.Path); if (fi.Exists && fi.Length >= Min && !SkipFiles.Contains(it.Path)) { it.Size = fi.Length; it.Date = fi.LastWriteTime; keep.Add(it); } } catch { } }
+            if (keep.Count > 0) _files[k] = keep; else _files.Remove(k);
+        }
+    }
+
+    public List<GBSpaceItem> Top(int n) {
+        var all = new List<GBSpaceItem>();
+        foreach (var l in _files.Values) all.AddRange(l);
+        all.Sort((a, b) => b.Size.CompareTo(a.Size));
+        if (all.Count > n) all.RemoveRange(n, all.Count - n);
+        return all;
+    }
+    public int DirCount { get { return _dirs.Count; } }
+
+    // Index sur le disque (gzip) : "D<tab>date<tab>chemin" et "F<tab>taille<tab>date<tab>chemin"
+    public void Save(string path) {
+        string tmp = path + ".tmp";
+        using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write))
+        using (var gz = new GZipStream(fs, CompressionLevel.Fastest))
+        using (var w = new StreamWriter(gz, new UTF8Encoding(false))) {
+            w.WriteLine("GBBIG1");
+            foreach (var kv in _dirs) { w.Write("D\t"); w.Write(kv.Value); w.Write('\t'); w.WriteLine(kv.Key); }
+            foreach (var l in _files.Values) foreach (var it in l) { w.Write("F\t"); w.Write(it.Size); w.Write('\t'); w.Write(it.Date.Ticks); w.Write('\t'); w.WriteLine(it.Path); }
+        }
+        if (File.Exists(path)) File.Delete(path);
+        File.Move(tmp, path);
+    }
+    public bool Load(string path) {
+        _dirs.Clear(); _files.Clear();
+        try {
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read))
+            using (var gz = new GZipStream(fs, CompressionMode.Decompress))
+            using (var r = new StreamReader(gz, Encoding.UTF8)) {
+                if (r.ReadLine() != "GBBIG1") return false;
+                string ln;
+                while ((ln = r.ReadLine()) != null) {
+                    if (ln.StartsWith("D\t")) { int i = ln.IndexOf('\t', 2); _dirs[ln.Substring(i + 1)] = long.Parse(ln.Substring(2, i - 2)); }
+                    else if (ln.StartsWith("F\t")) {
+                        int i = ln.IndexOf('\t', 2), j = ln.IndexOf('\t', i + 1);
+                        var it = new GBSpaceItem { Size = long.Parse(ln.Substring(2, i - 2)), Date = new DateTime(long.Parse(ln.Substring(i + 1, j - i - 1))), Path = ln.Substring(j + 1) };
+                        string dk = System.IO.Path.GetDirectoryName(it.Path).TrimEnd('\\');
+                        List<GBSpaceItem> l; if (!_files.TryGetValue(dk, out l)) { l = new List<GBSpaceItem>(); _files[dk] = l; }
+                        l.Add(it);
+                    }
+                }
+            }
+            return _dirs.Count > 0;
+        } catch { _dirs.Clear(); _files.Clear(); return false; }
+    }
+}
+'@
 $Script:SpaceScanScript = {
     param($sync, $job)
-    function Get-SzDir([string]$p, $skipSet) {
-        # $skipSet : dossiers d'AUTRES programmes a ne pas compter (ex. les jeux dans le dossier de Steam)
-        $s = [int64]0
-        if (-not $p) { return $s }
-        try { if (-not [IO.Directory]::Exists($p)) { return $s } } catch { return $s }
-        $st = New-Object System.Collections.Stack; $st.Push($p)
-        while ($st.Count -gt 0) {
-            if ($sync.Cancel) { break }
-            $d = [string]$st.Pop()
-            try { foreach ($fl in [IO.Directory]::EnumerateFiles($d)) { try { $s += (New-Object IO.FileInfo($fl)).Length } catch {} } } catch {}
-            try { foreach ($sd in [IO.Directory]::EnumerateDirectories($d)) { try { if (([IO.File]::GetAttributes($sd) -band [IO.FileAttributes]::ReparsePoint) -eq 0 -and -not ($skipSet -and $skipSet.Contains($sd))) { $st.Push($sd) } } catch {} } } catch {}
-        }
-        return $s
-    }
+    # Le gros du travail est fait par GBSpace / GBBigScan (C#, compiles a l'ouverture de la fenetre)
+    $c = $sync.Ctl
+    function Set-St($t) { $c.Status = ""; $sync.Status = $t }
     function Set-Res($id, $h) { $h.Done = $true; $sync.R[$id] = $h; $sync.Rev++ }
     $only = @($job.Only | Where-Object { $_ })
     function Test-Want($id) { return ($only.Count -eq 0 -or $only -contains $id) }
@@ -11757,26 +12014,21 @@ $Script:SpaceScanScript = {
         $root = [string]$job.Root
         # Corbeille de ce disque (ton compte)
         if (Test-Want 'recycle') {
-            $sync.Status = "Corbeille..."
-            $rs = Get-SzDir (Join-Path $root ('$Recycle.Bin\' + $job.Sid))
+            Set-St "Corbeille..."
+            $rs = [GBSpace]::DirSize((Join-Path $root ('$Recycle.Bin\' + $job.Sid)), $null, $c)
             if ($rs -lt 4KB) { $rs = [int64]0 }   # (une Corbeille vide garde son petit fichier desktop.ini)
             Set-Res 'recycle' @{ Size = $rs }
         }
         # Temporaires et caches (disque de Windows seulement)
         foreach ($grp in @('temp', 'cache')) {
-            if (-not $job.IsSys -or -not (Test-Want $grp) -or $sync.Cancel) { continue }
-            $sync.Status = $(if ($grp -eq 'temp') { "Fichiers temporaires..." } else { "Caches..." })
+            if (-not $job.IsSys -or -not (Test-Want $grp) -or $c.Cancel) { continue }
+            Set-St $(if ($grp -eq 'temp') { "Fichiers temporaires..." } else { "Caches..." })
             $tot = [int64]0
             foreach ($t in @($job.Clean[$grp])) {
                 foreach ($p in @($t.P)) {
                     $x = [Environment]::ExpandEnvironmentVariables([string]$p)
                     if (-not $x -or $x -match '%') { continue }
-                    try {
-                        if ([IO.File]::Exists($x)) { $tot += (New-Object IO.FileInfo($x)).Length; continue }
-                        if (-not [IO.Directory]::Exists($x)) { continue }
-                        if ($t.Filter) { foreach ($fl in [IO.Directory]::EnumerateFiles($x, [string]$t.Filter)) { try { $tot += (New-Object IO.FileInfo($fl)).Length } catch {} } }
-                        else { $tot += Get-SzDir $x }
-                    } catch {}
+                    $tot += [GBSpace]::TargetSize($x, [string]$t.Filter, $c)
                 }
             }
             Set-Res $grp @{ Size = $tot }
@@ -11784,115 +12036,62 @@ $Script:SpaceScanScript = {
         # Mise en veille prolongee (hiberfil.sys, souvent 40 % de la RAM)
         if ($job.IsSys -and (Test-Want 'hiber')) {
             $hs = [int64]0
-            try { $hf = New-Object IO.FileInfo((Join-Path $root 'hiberfil.sys')); if ($hf.Exists) { $hs = $hf.Length } } catch {}
-            if ($hs -eq 0) { try { foreach ($fi in (New-Object IO.DirectoryInfo($root)).EnumerateFiles('hiberfil.sys')) { $hs = $fi.Length } } catch {} }
+            try { foreach ($fi in (New-Object IO.DirectoryInfo($root)).EnumerateFiles('hiberfil.sys')) { $hs = $fi.Length } } catch {}
             Set-Res 'hiber' @{ Size = $hs }
         }
         # Ancienne version de Windows (apres une grosse mise a jour)
         if (Test-Want 'old') {
-            $sync.Status = "Ancienne version de Windows..."
+            Set-St "Ancienne version de Windows..."
             $os = [int64]0
-            foreach ($n in @('Windows.old', '$WINDOWS.~BT', '$Windows.~WS')) { $os += Get-SzDir (Join-Path $root $n) }
+            foreach ($n in @('Windows.old', '$WINDOWS.~BT', '$Windows.~WS')) { $os += [GBSpace]::DirSize((Join-Path $root $n), $null, $c) }
             Set-Res 'old' @{ Size = $os }
         }
-        # Telechargements de plus de 30 jours (si le dossier Telechargements est sur ce disque)
-        $dlSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-        if ($job.Downloads -and (Test-Want 'downloads') -and -not $sync.Cancel) {
-            $sync.Status = "Telechargements..."
-            $lim = (Get-Date).AddDays(-30); $items = New-Object System.Collections.ArrayList; $tot = [int64]0
-            $dlFull = ([string]$job.Downloads).TrimEnd('\')
-            try {
-                foreach ($en in (New-Object IO.DirectoryInfo($dlFull)).EnumerateFileSystemInfos()) {
-                    if ($sync.Cancel) { break }
-                    try {
-                        if ($en.Name -ieq 'desktop.ini') { continue }
-                        # Date la plus recente (modification ou copie) de l'element et de tout ce qu'il contient
-                        $dt = $en.LastWriteTime; if ($en.CreationTime -gt $dt) { $dt = $en.CreationTime }
-                        $sz = [int64]0; $isDir = ($en -is [IO.DirectoryInfo])
-                        if ($isDir) {
-                            if (($en.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
-                            foreach ($fi in $en.EnumerateFiles('*', [IO.SearchOption]::AllDirectories)) {
-                                $sz += $fi.Length
-                                if ($fi.LastWriteTime -gt $dt) { $dt = $fi.LastWriteTime }; if ($fi.CreationTime -gt $dt) { $dt = $fi.CreationTime }
-                            }
-                        } else { $sz = $en.Length }
-                        if ($dt -lt $lim -and $sz -gt 0) { [void]$items.Add(@{ Path = $en.FullName; Size = $sz; Date = $dt; IsDir = $isDir }); $tot += $sz; [void]$dlSet.Add($en.FullName) }
-                    } catch {}
-                }
-            } catch {}
-            Set-Res 'downloads' @{ Size = $tot; Items = @($items | Sort-Object { -[int64]$_.Size }) }
-        } elseif (Test-Want 'downloads') { Set-Res 'downloads' @{ Size = [int64]0; Items = @() } }   # dossier Telechargements sur un autre disque
-        # Programmes et jeux installes sur ce disque : taille reelle de leur dossier
-        if ((Test-Want 'apps') -and -not $sync.Cancel) {
-            $tot = [int64]0; $n = 0; $i = 0
-            $appSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-            foreach ($a in @($job.Apps)) { if ($a.Dir) { [void]$appSet.Add(([string]$a.Dir).TrimEnd('\')) } }
+        # Telechargements : fichiers et dossiers auxquels rien n'a change depuis 30 jours (si le dossier est sur ce disque)
+        $dlDirs = New-Object System.Collections.ArrayList; $dlFiles = New-Object System.Collections.ArrayList
+        if ($job.Downloads -and (Test-Want 'downloads') -and -not $c.Cancel) {
+            Set-St "Telechargements..."
+            $items = @([GBSpace]::OldEntries([string]$job.Downloads, (Get-Date).AddDays(-30), $c))
+            $tot = [int64]0; foreach ($it in $items) { $tot += $it.Size; if ($it.IsDir) { [void]$dlDirs.Add($it.Path) } else { [void]$dlFiles.Add($it.Path) } }
+            Set-Res 'downloads' @{ Size = $tot; Items = $items }
+        } elseif (Test-Want 'downloads') {
+            if ($job.Downloads -and $sync.R['downloads']) { foreach ($it in @($sync.R['downloads'].Items)) { if ($it.IsDir) { [void]$dlDirs.Add($it.Path) } else { [void]$dlFiles.Add($it.Path) } } }
+            elseif (-not $job.Downloads) { Set-Res 'downloads' @{ Size = [int64]0; Items = @() } }   # dossier Telechargements sur un autre disque
+        }
+        # Programmes et jeux de ce disque : remesures seulement si leur dossier a change depuis la derniere fois
+        if ((Test-Want 'apps') -and -not $c.Cancel) {
+            $tot = [int64]0; $n = 0; $i = 0; $same = 0
+            $dirs = @(@($job.Apps) | Where-Object { $_.Dir } | ForEach-Object { ([string]$_.Dir).TrimEnd('\') })
             foreach ($a in @($job.Apps)) {
-                if ($sync.Cancel) { break }
-                $i++; $sync.Status = "Programmes : " + $a.Name + " (" + $i + "/" + @($job.Apps).Count + ")..."
-                $sz = [int64]0
-                if ($a.Dir) { $sz = Get-SzDir ([string]$a.Dir) $appSet }
+                if ($c.Cancel) { break }
+                $i++; Set-St ("Programmes : " + $a.Name + " (" + $i + "/" + @($job.Apps).Count + ")...")
+                $id = [string]$a.Id; $sz = [int64]0; $sig = ""
+                if ($a.Dir) {
+                    $sig = [GBSpace]::DirSig([string]$a.Dir)
+                    if ($sig -and $job.PrevSigs -and $job.PrevSigs[$id] -eq $sig -and $job.PrevSizes -and $null -ne $job.PrevSizes[$id]) { $sz = [int64]$job.PrevSizes[$id]; $same++ }
+                    else { $others = @($dirs | Where-Object { $_ -ne ([string]$a.Dir).TrimEnd('\') }); $sz = [GBSpace]::DirSize([string]$a.Dir, [string[]]$others, $c) }
+                }
                 if ($sz -eq 0 -and $a.SizeMo) { $sz = [int64]([double]$a.SizeMo * 1MB) }
-                $sync.AppSizes[[string]$a.Id] = $sz
+                $sync.AppSizes[$id] = $sz; $sync.AppSigs[$id] = $sig
                 $tot += $sz; $n++
             }
-            Set-Res 'apps' @{ Size = $tot; N = $n }
+            Set-Res 'apps' @{ Size = $tot; N = $n; Same = $same }
         }
-        # Gros fichiers (500 Mo et plus) : dossier personnel (disque de Windows) ou tout le disque, sans les dossiers des programmes
-        if ((Test-Want 'big') -and -not $sync.Cancel) {
-            $sync.Status = "Recherche des gros fichiers..."
-            $skip = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-            foreach ($x in @($job.Exclude)) { if ($x) { [void]$skip.Add(([string]$x).TrimEnd('\')) } }
-            $items = New-Object System.Collections.ArrayList; $tot = [int64]0
-            $deadline = (Get-Date).AddSeconds(150); $partial = $false
-            $personal = @('.mp4', '.mkv', '.avi', '.mov', '.wmv', '.webm', '.m4v', '.mpg', '.mpeg', '.ts', '.m2ts', '.flv', '.wav', '.flac',
-                          '.iso', '.img', '.vhd', '.vhdx', '.vmdk', '.ova', '.dmg', '.zip', '.rar', '.7z', '.tar', '.gz', '.tgz', '.xz', '.bz2', '.zst',
-                          '.exe', '.msi', '.dmp', '.psd', '.blend', '.raw', '.r3d', '.braw', '.bak', '.old', '.part', '.crdownload')
-            $st = New-Object System.Collections.Stack
-            foreach ($r in @($job.BigRoots)) { if ($r) { $st.Push(([string]$r).TrimEnd('\') + $(if (([string]$r).Length -le 3) { '\' } else { '' })) } }
-            $seen = 0
-            while ($st.Count -gt 0) {
-                if ($sync.Cancel) { break }
-                if ((Get-Date) -gt $deadline) { $partial = $true; break }
-                $d = [string]$st.Pop()
-                $seen++; if (($seen % 200) -eq 0) { $sync.Status = "Gros fichiers : " + $d }
-                try {
-                    foreach ($fl in [IO.Directory]::EnumerateFiles($d)) {
-                        try {
-                            $fi = New-Object IO.FileInfo($fl)
-                            if ($fi.Length -lt 500MB) { continue }
-                            # fichier "en ligne uniquement" (OneDrive...) : il ne prend pas de place sur le disque
-                            if (([int]$fi.Attributes -band 0x441000) -ne 0) { continue }
-                            if ($fi.Name -match '^(pagefile|swapfile|hiberfil)\.sys$' -or $dlSet.Contains($fi.FullName)) { continue }
-                            $ext = $fi.Extension.ToLower()
-                            if ($personal -notcontains $ext) { continue }
-                            # Installateur : oui ; executable a cote de ses DLL (programme portable, jeu) : non
-                            if (($ext -eq '.exe' -or $ext -eq '.msi') -and $fi.Name -notmatch '(?i)setup|install|redist|update|patch|_x64|_x86') {
-                                $hasDll = $false; try { foreach ($x in [IO.Directory]::EnumerateFiles($fi.DirectoryName, '*.dll')) { $hasDll = $true; break } } catch {}
-                                if ($hasDll) { continue }
-                            }
-                            [void]$items.Add(@{ Path = $fi.FullName; Size = $fi.Length; Date = $fi.LastWriteTime }); $tot += $fi.Length
-                        } catch {}
-                    }
-                } catch {}
-                try {
-                    foreach ($sd in [IO.Directory]::EnumerateDirectories($d)) {
-                        try {
-                            $nm = [IO.Path]::GetFileName($sd)
-                            if ($nm -match '^(\$|System Volume Information$|WindowsApps$|Config\.Msi$|Recovery$)') { continue }
-                            if ($skip.Contains($sd.TrimEnd('\')) -or $dlSet.Contains($sd)) { continue }   # (dossier deja liste dans Telechargements)
-                            if (([IO.File]::GetAttributes($sd) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
-                            $st.Push($sd)
-                        } catch {}
-                    }
-                } catch {}
-            }
-            $top = @($items | Sort-Object { -[int64]$_.Size } | Select-Object -First 100)
-            $tt = [int64]0; foreach ($it in $top) { $tt += [int64]$it.Size }
-            Set-Res 'big' @{ Size = $tt; Items = $top; Partial = $partial }
+        # Gros fichiers personnels (500 Mo et plus) : verification rapide grace a l'index de la derniere analyse
+        if ((Test-Want 'big') -and -not $c.Cancel) {
+            Set-St "Gros fichiers..."
+            $b = New-Object GBBigScan
+            $b.Roots = [string[]]@($job.BigRoots)
+            $b.SetLists([string[]]@($job.Exts), [string[]]@($job.Exclude), [string[]]@($dlDirs), [string[]]@($dlFiles))
+            $how = 'full'
+            if ($job.Mode -eq 'check' -and $job.Index -and (Test-Path -LiteralPath $job.Index) -and $b.Load([string]$job.Index)) { Set-St "Gros fichiers : verification..."; $b.Check($c); $how = 'check' }
+            else { $b.Full($c) }
+            if (-not $c.Cancel -and -not $b.Partial -and $job.Index) { try { $b.Save([string]$job.Index) } catch {} }
+            $top = @($b.Top(100))
+            $tt = [int64]0; foreach ($it in $top) { $tt += $it.Size }
+            Set-Res 'big' @{ Size = $tt; Items = $top; Partial = $b.Partial; How = $how; Dirs = $b.DirCount; Read = $b.DirsRead }
         }
     } catch { $sync.Error = $_.Exception.Message }
-    finally { $sync.Status = ""; $sync.Done = $true }
+    finally { $c.Status = ""; $sync.Status = ""; $sync.Done = $true }
 }
 
 # Disques internes : lettre, nom, type (SSD / disque dur), espace libre
@@ -11943,6 +12142,10 @@ function Remove-GBSpaceFiles($items, [bool]$permanent, [string]$root) {
 function Show-GBSpaceWizard {
     if ($Script:Boosted) {
         [System.Windows.Forms.MessageBox]::Show("Arrete d'abord le boost : l'analyse des disques ralentirait ton jeu.", "GameBoost") | Out-Null
+        return
+    }
+    if (-not (Add-GBCompiled 'GBSpace' $Script:GBSpaceSrc $null 'GBBigScan')) {
+        [System.Windows.Forms.MessageBox]::Show(("L'analyse des disques n'a pas pu demarrer (un antivirus bloque peut-etre la compilation) :`r`n" + $Script:GBCompileError), "GameBoost") | Out-Null
         return
     }
     $k = [single]1.0; if ($Script:DpiScale) { $k = [single]$Script:DpiScale }
@@ -12054,19 +12257,76 @@ function Show-GBSpaceWizard {
         temp = @($Script:CleanTargets | Where-Object { @('usertemp', 'wintemp', 'wucache', 'docache', 'wer') -contains $_.Id })
         cache = @($Script:CleanTargets | Where-Object { @('thumbs', 'dxcache', 'nvcache', 'amdcache', 'intelcache') -contains $_.Id })
     }
+    # Chaque analyse est enregistree (un fichier par disque) : a la reouverture on montre tout de suite le dernier resultat
+    # et on verifie seulement ce qui a change (dossiers des programmes, index des gros fichiers)
+    $sw.CacheDir = Join-Path $AppDir 'espace'
+    $sw.Exts = @('.mp4', '.mkv', '.avi', '.mov', '.wmv', '.webm', '.m4v', '.mpg', '.mpeg', '.ts', '.m2ts', '.flv', '.wav', '.flac',
+                 '.iso', '.img', '.vhd', '.vhdx', '.vmdk', '.ova', '.dmg', '.zip', '.rar', '.7z', '.tar', '.gz', '.tgz', '.xz', '.bz2', '.zst',
+                 '.exe', '.msi', '.dmp', '.psd', '.blend', '.raw', '.r3d', '.braw', '.bak', '.old', '.part', '.crdownload')
+    $cacheFile = { param($dd, [string]$ext) return (Join-Path $sw.CacheDir ($dd.Letter + $ext)) }
+    $saveCache = {
+        $sy = $sw.Sync; if (-not $sy -or $sy.Error -or $sy.Ctl.Cancel -or -not $sw.Drive) { return }
+        try {
+            $o = @{ V = 1; Saved = (Get-Date).Ticks; Total = [int64]$sw.Drive.Total; R = @{}; AppSizes = @{}; AppSigs = @{} }
+            foreach ($kk in @($sy.R.Keys)) {
+                $r = $sy.R[$kk]; $h = @{ Size = [int64]$r.Size; N = [int]$r.N; Partial = [bool]$r.Partial }
+                if ($null -ne $r.Items) { $h.Items = @(@($r.Items) | ForEach-Object { @{ P = [string]$_.Path; S = [int64]$_.Size; T = ([datetime]$_.Date).Ticks; D = [bool]$_.IsDir } }) }
+                $o.R[$kk] = $h
+            }
+            foreach ($kk in @($sy.AppSizes.Keys)) { $o.AppSizes[$kk] = [int64]$sy.AppSizes[$kk] }
+            foreach ($kk in @($sy.AppSigs.Keys)) { $o.AppSigs[$kk] = [string]$sy.AppSigs[$kk] }
+            if (-not (Test-Path -LiteralPath $sw.CacheDir)) { [void](New-Item -ItemType Directory -Path $sw.CacheDir -Force) }
+            [IO.File]::WriteAllText((& $cacheFile $sw.Drive '.json'), ($o | ConvertTo-Json -Depth 6 -Compress), (New-Object Text.UTF8Encoding($false)))
+            $sw.CacheAt = Get-Date
+        } catch { try { Log ("Liberer de l'espace : enregistrement de l'analyse impossible : " + $_.Exception.Message) } catch {} }
+    }
+    $loadCache = {
+        param($dd)
+        $fp = & $cacheFile $dd '.json'
+        if (-not (Test-Path -LiteralPath $fp)) { return $null }
+        try {
+            $j = [IO.File]::ReadAllText($fp) | ConvertFrom-Json
+            if ([int]$j.V -ne 1 -or [int64]$j.Total -ne [int64]$dd.Total) { return $null }   # (autre disque sous la meme lettre)
+            $res = @{ At = [datetime][int64]$j.Saved; R = @{}; AppSizes = @{}; AppSigs = @{} }
+            foreach ($pp in $j.R.PSObject.Properties) {
+                $v = $pp.Value; $h = @{ Size = [int64]$v.Size; N = [int]$v.N; Partial = [bool]$v.Partial; Done = $true }
+                if ($null -ne $v.Items) { $h.Items = @(@($v.Items) | ForEach-Object { @{ Path = [string]$_.P; Size = [int64]$_.S; Date = [datetime][int64]$_.T; IsDir = [bool]$_.D } }) }
+                $res.R[$pp.Name] = $h
+            }
+            if ($j.AppSizes) { foreach ($pp in $j.AppSizes.PSObject.Properties) { $res.AppSizes[$pp.Name] = [int64]$pp.Value } }
+            if ($j.AppSigs) { foreach ($pp in $j.AppSigs.PSObject.Properties) { $res.AppSigs[$pp.Name] = [string]$pp.Value } }
+            return $res
+        } catch { return $null }
+    }
+    $ago = {
+        param([datetime]$t)
+        $m = [int]((Get-Date) - $t).TotalMinutes
+        if ($m -lt 2) { return "a l'instant" }; if ($m -lt 60) { return ("il y a " + $m + " min") }
+        if ($m -lt 1440) { return ("il y a " + [int]($m / 60) + " h") }; return ("le " + $t.ToString('dd/MM') + " a " + $t.ToString('HH:mm'))
+    }
     $stopScan = {
-        if ($sw.Sync) { $sw.Sync.Cancel = $true }
+        if ($sw.Sync) { $sw.Sync.Cancel = $true; try { $sw.Sync.Ctl.Cancel = $true } catch {} }
         if ($sw.Task) { Stop-BackgroundTask $sw.Task; $sw.Task = $null }
         $pb.Visible = $false
     }
+    # $mode : 'check' = verifie ce qui a change depuis la derniere analyse ; 'full' = tout remesurer
+    # $pre : resultat enregistre (affiche tout de suite pendant la verification)
     $startScan = {
-        param($onlyIds)
+        param($onlyIds, [string]$mode = 'check', $pre = $null)
         $dd = $sw.Drive; if (-not $dd) { return }
         if ($sw.Task) { & $stopScan }
-        $keep = @{}; $sizes = @{}
-        if ($onlyIds -and $sw.Sync) { foreach ($kk in @($sw.Sync.R.Keys)) { if (@($onlyIds) -notcontains $kk) { $keep[$kk] = $sw.Sync.R[$kk] } }; foreach ($kk in @($sw.Sync.AppSizes.Keys)) { $sizes[$kk] = $sw.Sync.AppSizes[$kk] } }
-        $sync = [hashtable]::Synchronized(@{ Done = $false; Error = $null; Status = "Analyse..."; Cancel = $false; Rev = 0
-                                              R = [hashtable]::Synchronized($keep); AppSizes = [hashtable]::Synchronized($sizes) })
+        $keep = @{}; $sizes = @{}; $sigs = @{}
+        if ($pre) { foreach ($kk in @($pre.R.Keys)) { $keep[$kk] = $pre.R[$kk] }; $sizes = $pre.AppSizes; $sigs = $pre.AppSigs }
+        elseif ($sw.Sync -and $mode -ne 'full') {
+            foreach ($kk in @($sw.Sync.R.Keys)) { if (-not $onlyIds -or @($onlyIds) -notcontains $kk) { $keep[$kk] = $sw.Sync.R[$kk] } }
+            foreach ($kk in @($sw.Sync.AppSizes.Keys)) { $sizes[$kk] = $sw.Sync.AppSizes[$kk] }
+            foreach ($kk in @($sw.Sync.AppSigs.Keys)) { $sigs[$kk] = $sw.Sync.AppSigs[$kk] }
+        }
+        $prevSizes = @{}; foreach ($kk in @($sizes.Keys)) { $prevSizes[$kk] = $sizes[$kk] }
+        $prevSigs = @{}; foreach ($kk in @($sigs.Keys)) { $prevSigs[$kk] = $sigs[$kk] }
+        if ($mode -eq 'full') { $keep = @{} }
+        $sync = [hashtable]::Synchronized(@{ Done = $false; Error = $null; Status = "Analyse..."; Cancel = $false; Rev = 0; Ctl = (New-Object GBSpaceCtl)
+                                              R = [hashtable]::Synchronized($keep); AppSizes = [hashtable]::Synchronized($sizes); AppSigs = [hashtable]::Synchronized(@{}) })
         $dl = $null; try { $dl = (New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path } catch {}
         if (-not $dl) { $dl = Join-Path $env:USERPROFILE 'Downloads' }
         if (-not ($dl -and $dl.StartsWith($dd.Root, [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $dl))) { $dl = $null }
@@ -12076,11 +12336,14 @@ function Show-GBSpaceWizard {
         foreach ($p in @($env:windir, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData, (Join-Path $env:USERPROFILE 'AppData'), $env:OneDrive, $env:OneDriveConsumer, $env:OneDriveCommercial)) { if ($p) { [void]$excl.Add($p) } }
         foreach ($n in @('Program Files', 'Program Files (x86)', 'ProgramData', 'Windows', 'SteamLibrary', 'XboxGames', 'Epic Games')) { [void]$excl.Add((Join-Path $dd.Root $n)) }
         $roots = @($dd.Root); if ($dd.IsSys) { $roots = @($env:USERPROFILE) }
+        if ($mode -eq 'full') { $prevSigs = @{}; $prevSizes = @{} }
+        if (-not (Test-Path -LiteralPath $sw.CacheDir)) { try { [void](New-Item -ItemType Directory -Path $sw.CacheDir -Force) } catch {} }
         $job = @{ Root = $dd.Root; IsSys = [bool]$dd.IsSys; Sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; Only = @($onlyIds)
-                  Clean = $sw.CleanGroups; Downloads = $dl; BigRoots = $roots; Exclude = @($excl)
+                  Clean = $sw.CleanGroups; Downloads = $dl; BigRoots = $roots; Exclude = @($excl); Exts = $sw.Exts
+                  Mode = $mode; Index = (& $cacheFile $dd '-gros.gz'); PrevSigs = $prevSigs; PrevSizes = $prevSizes
                   Apps = @($sw.Apps | ForEach-Object { @{ Id = $_.Id; Name = $_.App.Name; Dir = $_.Dir; SizeMo = $_.App.SizeMo } }) }
-        foreach ($id in @($onlyIds)) { if ($id) { $sync.R.Remove($id) } }
-        $sw.Sync = $sync; $sw.Rev = -1
+        if (-not $pre) { foreach ($id in @($onlyIds)) { if ($id) { $sync.R.Remove($id) } } }
+        $sw.Sync = $sync; $sw.Rev = -1; $sw.ScanStart = Get-Date; $sw.ScanMode = $mode; $sw.ScanOnly = [bool]$onlyIds
         $sw.Task = Start-BackgroundTask $Script:SpaceScanScript $sync $job
         $pb.Visible = $true
         $poll.Start()
@@ -12105,10 +12368,22 @@ function Show-GBSpaceWizard {
     }
     $openDrive = {
         param($dd)
-        $sw.Drive = $dd
-        & $loadApps $dd
-        & $renderOverview
-        & $startScan $null
+        $sw.Drive = $dd; $sw.Sync = $null; $sw.CacheAt = $null
+        $pre = & $loadCache $dd
+        if ($pre) {
+            # Dernier resultat affiche tout de suite, puis verification de ce qui a change
+            $sw.CacheAt = $pre.At
+            $sw.Sync = [hashtable]::Synchronized(@{ Done = $true; R = [hashtable]::Synchronized($pre.R); AppSizes = [hashtable]::Synchronized($pre.AppSizes); AppSigs = @{}; Ctl = (New-Object GBSpaceCtl) })
+            & $renderOverview; & $sortRows
+            & $setStatus ("Derniere analyse " + (& $ago $pre.At) + " : verification de ce qui a change...") $cText
+            [System.Windows.Forms.Application]::DoEvents()
+            & $loadApps $dd
+            & $startScan $null 'check' $pre
+        } else {
+            & $renderOverview
+            & $loadApps $dd
+            & $startScan $null 'full'
+        }
     }
     $catSize = { param($id) if ($sw.Sync -and $sw.Sync.R.ContainsKey($id)) { return [int64]$sw.Sync.R[$id].Size }; return $null }
     $renderOverview = {
@@ -12116,7 +12391,10 @@ function Show-GBSpaceWizard {
         $pg = & $newPage
         $null = & $lbl $pg (& $driveTitle $dd) 0 0 520 28 $fontPage $cText "Top, Left"
         $sw.LblDrive = & $lbl $pg (& $driveLine $dd) 0 32 520 22 $fontUI $cMuted "Top, Left"
-        $sw.Bar = & $bar $pg 540 10 412 16 $dd "Top, Left, Right"
+        $sw.Bar = & $bar $pg 540 10 252 16 $dd "Top, Left, Right"
+        $bRe = & $btn $pg "Tout reanalyser" 806 2 146 28 $null "Top, Right"
+        $tip.SetToolTip($bRe, "Remesure tout le disque au lieu de verifier seulement ce qui a change depuis la derniere analyse.")
+        $bRe.Add_Click({ if (-not $sw.CleanTask) { & $setStatus "Analyse complete du disque..." $cText; & $startScan $null 'full'; & $refreshRows } })
         $sw.LblTotal = & $lbl $pg "Analyse en cours..." 540 32 412 22 $fontBold $cYellow "Top, Left, Right"
         $sw.LblTotal.TextAlign = "TopRight"
         $lp = New-Object System.Windows.Forms.Panel
@@ -12187,10 +12465,21 @@ function Show-GBSpaceWizard {
         $sy = $sw.Sync
         if ($sy) {
             if ($sy.Rev -ne $sw.Rev) { $sw.Rev = $sy.Rev; & $refreshRows; if ($sw.Page -eq 3 -and $sw.Cat -eq 'apps') { & $fillApps } }
-            if (-not $sy.Done) { if ($sy.Status) { & $setStatus $sy.Status $cText } }
+            if (-not $sy.Done) {
+                $stx = [string]$sy.Status; try { if ($sy.Ctl.Status) { $stx = [string]$sy.Ctl.Status } } catch {}
+                if ($stx -and -not $sw.ScanOnly) { if ($sw.ScanMode -eq 'check' -and $sw.CacheAt) { $stx = "Verification (derniere analyse " + (& $ago $sw.CacheAt) + ") : " + $stx }; & $setStatus $stx $cText }
+            }
             elseif ($sw.Task) {
                 Stop-BackgroundTask $sw.Task; $sw.Task = $null; $pb.Visible = $false
-                if ($sy.Error) { & $setStatus ("Analyse incomplete : " + $sy.Error) $cYellow } else { & $setStatus "Analyse terminee. Choisis une ligne pour voir le detail ou liberer la place." $cGreen }
+                $secs = [math]::Max(1, [int]((Get-Date) - $sw.ScanStart).TotalSeconds)
+                if ($sy.Error) { & $setStatus ("Analyse incomplete : " + $sy.Error) $cYellow }
+                else {
+                    $wasCheck = ($sw.ScanMode -eq 'check' -and $sw.CacheAt)
+                    & $saveCache
+                    if ($sw.ScanOnly) { }   # (remesure apres un nettoyage : on garde le message du nettoyage)
+                    elseif ($wasCheck) { & $setStatus ("Verifie en " + $secs + " s : resultats a jour. Choisis une ligne pour voir le detail ou liberer la place.") $cGreen }
+                    else { & $setStatus ("Analyse terminee en " + $secs + " s (enregistree : la prochaine fois, seule une verification sera faite).") $cGreen }
+                }
                 & $refreshRows; & $sortRows
                 if ($sw.Page -eq 3 -and $sw.Cat -eq 'apps') { & $fillApps }
             }
