@@ -2852,12 +2852,12 @@ $btnGames.Font = $fontHud
 $btnGames.ForeColor = $cCyan
 $btnGames.FlatAppearance.BorderColor = $cCyan
 $tip.SetToolTip($btnGames, "Historique de tes parties (FPS, 1 % bas, CPU, GPU, ping) avec graphique, overlay en jeu et sauvegarde de tes sauvegardes de jeux.")
-$btnUninst = New-Button "DESINSTALLATION PROFONDE" 540 116 250 30
+$btnUninst = New-Button "LIBERER DE L'ESPACE" 540 116 250 30
 $btnUninst.Font = $fontHud
 $btnUninst.ForeColor = $cYellow
 $btnUninst.FlatAppearance.BorderColor = $cYellow
 $tip.SetToolTip($btnWinCfg, "Reglages permanents de Windows (confidentialite, pubs, jeu, Windows Update, barre des taches, Explorateur) et suppression des applis preinstallees. Tout est annulable.")
-$tip.SetToolTip($btnUninst, "Desinstalle un programme avec son desinstalleur officiel, puis supprime tout ce qu'il laisse (dossiers caches, registre, raccourcis, services, taches, pare-feu).")
+$tip.SetToolTip($btnUninst, "Choisis un disque : GameBoost montre tout ce que tu peux y liberer (programmes et jeux, gros fichiers, vieux telechargements, Corbeille, temporaires), puis tu choisis quoi supprimer. Les programmes sont desinstalles en profondeur, avec tous leurs restes.")
 
 # Place les jauges selon le materiel : portable hybride = 2 jauges GPU, PC avec une seule carte = 1 jauge
 function Set-GpuMeterLayout {
@@ -9622,7 +9622,7 @@ function Show-WindowsConfig {
         $bLoc = & $mkPanelBtn "Ouvrir l'emplacement" 416 82 170 $null
         $bRef = & $mkPanelBtn "Actualiser" 594 82 120 $null
         $null = & $mkPanelLbl ("Ne desactive pas ton antivirus ni les utilitaires de ta carte son / pave tactile si tu t'en sers. Pour enlever un programme pour de bon : " +
-                               "Desinstallation profonde (fenetre principale).") 0 ($panel.ClientSize.Height - [int](46 * $sc)) 780 44 $cMuted "Bottom, Left, Right"
+                               "Liberer de l'espace (fenetre principale).") 0 ($panel.ClientSize.Height - [int](46 * $sc)) 780 44 $cMuted "Bottom, Left, Right"
         $wc.Su.Set = {
             param([bool]$enable)
             $sel = @($wc.Su.Lv.CheckedItems | ForEach-Object { $_.Tag } | Where-Object { $_.Enabled -ne $enable })
@@ -11405,6 +11405,9 @@ function Show-GBLeftovers($ctx, $items) {
 }
 
 function Show-DeepUninstall {
+    # -Drive : seulement les programmes installes sur ce disque ; -SelectKey : programme (cle du registre ou famille Store) a selectionner ;
+    # -AutoStart : lance tout de suite la desinstallation profonde du programme selectionne (depuis Liberer de l'espace)
+    param([string]$Drive, [string]$SelectKey, [switch]$Store, [switch]$AutoStart)
     if ($Script:Boosted) {
         [System.Windows.Forms.MessageBox]::Show("Arrete d'abord le boost (un desinstalleur a besoin de Windows Installer et des services).", "GameBoost") | Out-Null
         return
@@ -11496,6 +11499,7 @@ function Show-DeepUninstall {
         $du.Progs = @(Get-GBInstalledPrograms)
         if ($cmbKind.SelectedIndex -eq 1) { $du.All = @(Get-GBStoreApps | Sort-Object Name) }
         else { $du.All = @($du.Progs | Sort-Object Name) }
+        if ($Drive) { $dr = $Drive.Substring(0, 1) + ':\'; $du.All = @($du.All | Where-Object { $_.Dir -and ([string]$_.Dir).StartsWith($dr, [StringComparison]::OrdinalIgnoreCase) }) }
         & $fill
     }
     $setBusy = {
@@ -11667,13 +11671,699 @@ function Show-DeepUninstall {
         param($sender, $e)
         if ($du.Mode -ne '') { [System.Windows.Forms.MessageBox]::Show("Desinstallation en cours : termine-la d'abord.", "GameBoost") | Out-Null; $e.Cancel = $true }
     })
-    $f.Add_Shown({ $cmbKind.SelectedIndex = 0 })
+    $f.Add_Shown({
+        if ($Drive) { $f.Text = "GameBoost - Desinstallation profonde (disque " + $Drive.Substring(0, 1) + ":)" }
+        $cmbKind.SelectedIndex = $(if ($Store) { 1 } else { 0 })
+        if ($SelectKey) {
+            foreach ($it in $lv.Items) {
+                $a0 = $it.Tag; $k0 = [string]$a0.Key; if ($a0.Kind -eq 'Store') { $k0 = [string]$a0.PkgFamily }
+                if ($k0 -eq $SelectKey) { $it.Selected = $true; $it.Focused = $true; $it.EnsureVisible(); break }
+            }
+            if ($AutoStart -and $lv.SelectedItems.Count -gt 0) {
+                # (laisse la fenetre s'afficher avant la question de confirmation)
+                $go = New-Object System.Windows.Forms.Timer; $go.Interval = 150
+                $go.Add_Tick({ $this.Stop(); $this.Dispose(); & $startDeep $false })
+                $go.Start()
+            }
+        }
+    })
     $Script:BusyDepth++     # pas de boost automatique pendant une desinstallation
     try { [void]$f.ShowDialog($form) }
     finally {
         $poll.Stop(); $poll.Dispose()
         if ($du.Task) { Stop-BackgroundTask $du.Task }
         $il.Dispose(); $f.Dispose()
+        $Script:BusyDepth--
+        Update-BoostButton
+    }
+}
+
+
+# --- Liberer de l'espace : parcours par disque ---------------------------------------------------
+# 1. on choisit un disque, 2. GameBoost montre tout ce qu'on peut y liberer (avec la taille de chaque chose),
+# 3. on choisit quoi supprimer (programmes : desinstallation profonde ; fichiers : liste a cocher).
+# Rien n'est supprime sans une confirmation ; les fichiers personnels vont dans la Corbeille par defaut.
+$Script:SpaceScanScript = {
+    param($sync, $job)
+    function Get-SzDir([string]$p, $skipSet) {
+        # $skipSet : dossiers d'AUTRES programmes a ne pas compter (ex. les jeux dans le dossier de Steam)
+        $s = [int64]0
+        if (-not $p) { return $s }
+        try { if (-not [IO.Directory]::Exists($p)) { return $s } } catch { return $s }
+        $st = New-Object System.Collections.Stack; $st.Push($p)
+        while ($st.Count -gt 0) {
+            if ($sync.Cancel) { break }
+            $d = [string]$st.Pop()
+            try { foreach ($fl in [IO.Directory]::EnumerateFiles($d)) { try { $s += (New-Object IO.FileInfo($fl)).Length } catch {} } } catch {}
+            try { foreach ($sd in [IO.Directory]::EnumerateDirectories($d)) { try { if (([IO.File]::GetAttributes($sd) -band [IO.FileAttributes]::ReparsePoint) -eq 0 -and -not ($skipSet -and $skipSet.Contains($sd))) { $st.Push($sd) } } catch {} } } catch {}
+        }
+        return $s
+    }
+    function Set-Res($id, $h) { $h.Done = $true; $sync.R[$id] = $h; $sync.Rev++ }
+    $only = @($job.Only | Where-Object { $_ })
+    function Test-Want($id) { return ($only.Count -eq 0 -or $only -contains $id) }
+    try {
+        $root = [string]$job.Root
+        # Corbeille de ce disque (ton compte)
+        if (Test-Want 'recycle') {
+            $sync.Status = "Corbeille..."
+            $rs = Get-SzDir (Join-Path $root ('$Recycle.Bin\' + $job.Sid))
+            if ($rs -lt 4KB) { $rs = [int64]0 }   # (une Corbeille vide garde son petit fichier desktop.ini)
+            Set-Res 'recycle' @{ Size = $rs }
+        }
+        # Temporaires et caches (disque de Windows seulement)
+        foreach ($grp in @('temp', 'cache')) {
+            if (-not $job.IsSys -or -not (Test-Want $grp) -or $sync.Cancel) { continue }
+            $sync.Status = $(if ($grp -eq 'temp') { "Fichiers temporaires..." } else { "Caches..." })
+            $tot = [int64]0
+            foreach ($t in @($job.Clean[$grp])) {
+                foreach ($p in @($t.P)) {
+                    $x = [Environment]::ExpandEnvironmentVariables([string]$p)
+                    if (-not $x -or $x -match '%') { continue }
+                    try {
+                        if ([IO.File]::Exists($x)) { $tot += (New-Object IO.FileInfo($x)).Length; continue }
+                        if (-not [IO.Directory]::Exists($x)) { continue }
+                        if ($t.Filter) { foreach ($fl in [IO.Directory]::EnumerateFiles($x, [string]$t.Filter)) { try { $tot += (New-Object IO.FileInfo($fl)).Length } catch {} } }
+                        else { $tot += Get-SzDir $x }
+                    } catch {}
+                }
+            }
+            Set-Res $grp @{ Size = $tot }
+        }
+        # Mise en veille prolongee (hiberfil.sys, souvent 40 % de la RAM)
+        if ($job.IsSys -and (Test-Want 'hiber')) {
+            $hs = [int64]0
+            try { $hf = New-Object IO.FileInfo((Join-Path $root 'hiberfil.sys')); if ($hf.Exists) { $hs = $hf.Length } } catch {}
+            if ($hs -eq 0) { try { foreach ($fi in (New-Object IO.DirectoryInfo($root)).EnumerateFiles('hiberfil.sys')) { $hs = $fi.Length } } catch {} }
+            Set-Res 'hiber' @{ Size = $hs }
+        }
+        # Ancienne version de Windows (apres une grosse mise a jour)
+        if (Test-Want 'old') {
+            $sync.Status = "Ancienne version de Windows..."
+            $os = [int64]0
+            foreach ($n in @('Windows.old', '$WINDOWS.~BT', '$Windows.~WS')) { $os += Get-SzDir (Join-Path $root $n) }
+            Set-Res 'old' @{ Size = $os }
+        }
+        # Telechargements de plus de 30 jours (si le dossier Telechargements est sur ce disque)
+        $dlSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        if ($job.Downloads -and (Test-Want 'downloads') -and -not $sync.Cancel) {
+            $sync.Status = "Telechargements..."
+            $lim = (Get-Date).AddDays(-30); $items = New-Object System.Collections.ArrayList; $tot = [int64]0
+            $dlFull = ([string]$job.Downloads).TrimEnd('\')
+            try {
+                foreach ($en in (New-Object IO.DirectoryInfo($dlFull)).EnumerateFileSystemInfos()) {
+                    if ($sync.Cancel) { break }
+                    try {
+                        if ($en.Name -ieq 'desktop.ini') { continue }
+                        # Date la plus recente (modification ou copie) de l'element et de tout ce qu'il contient
+                        $dt = $en.LastWriteTime; if ($en.CreationTime -gt $dt) { $dt = $en.CreationTime }
+                        $sz = [int64]0; $isDir = ($en -is [IO.DirectoryInfo])
+                        if ($isDir) {
+                            if (($en.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                            foreach ($fi in $en.EnumerateFiles('*', [IO.SearchOption]::AllDirectories)) {
+                                $sz += $fi.Length
+                                if ($fi.LastWriteTime -gt $dt) { $dt = $fi.LastWriteTime }; if ($fi.CreationTime -gt $dt) { $dt = $fi.CreationTime }
+                            }
+                        } else { $sz = $en.Length }
+                        if ($dt -lt $lim -and $sz -gt 0) { [void]$items.Add(@{ Path = $en.FullName; Size = $sz; Date = $dt; IsDir = $isDir }); $tot += $sz; [void]$dlSet.Add($en.FullName) }
+                    } catch {}
+                }
+            } catch {}
+            Set-Res 'downloads' @{ Size = $tot; Items = @($items | Sort-Object { -[int64]$_.Size }) }
+        } elseif (Test-Want 'downloads') { Set-Res 'downloads' @{ Size = [int64]0; Items = @() } }   # dossier Telechargements sur un autre disque
+        # Programmes et jeux installes sur ce disque : taille reelle de leur dossier
+        if ((Test-Want 'apps') -and -not $sync.Cancel) {
+            $tot = [int64]0; $n = 0; $i = 0
+            $appSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+            foreach ($a in @($job.Apps)) { if ($a.Dir) { [void]$appSet.Add(([string]$a.Dir).TrimEnd('\')) } }
+            foreach ($a in @($job.Apps)) {
+                if ($sync.Cancel) { break }
+                $i++; $sync.Status = "Programmes : " + $a.Name + " (" + $i + "/" + @($job.Apps).Count + ")..."
+                $sz = [int64]0
+                if ($a.Dir) { $sz = Get-SzDir ([string]$a.Dir) $appSet }
+                if ($sz -eq 0 -and $a.SizeMo) { $sz = [int64]([double]$a.SizeMo * 1MB) }
+                $sync.AppSizes[[string]$a.Id] = $sz
+                $tot += $sz; $n++
+            }
+            Set-Res 'apps' @{ Size = $tot; N = $n }
+        }
+        # Gros fichiers (500 Mo et plus) : dossier personnel (disque de Windows) ou tout le disque, sans les dossiers des programmes
+        if ((Test-Want 'big') -and -not $sync.Cancel) {
+            $sync.Status = "Recherche des gros fichiers..."
+            $skip = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+            foreach ($x in @($job.Exclude)) { if ($x) { [void]$skip.Add(([string]$x).TrimEnd('\')) } }
+            $items = New-Object System.Collections.ArrayList; $tot = [int64]0
+            $deadline = (Get-Date).AddSeconds(150); $partial = $false
+            $personal = @('.mp4', '.mkv', '.avi', '.mov', '.wmv', '.webm', '.m4v', '.mpg', '.mpeg', '.ts', '.m2ts', '.flv', '.wav', '.flac',
+                          '.iso', '.img', '.vhd', '.vhdx', '.vmdk', '.ova', '.dmg', '.zip', '.rar', '.7z', '.tar', '.gz', '.tgz', '.xz', '.bz2', '.zst',
+                          '.exe', '.msi', '.dmp', '.psd', '.blend', '.raw', '.r3d', '.braw', '.bak', '.old', '.part', '.crdownload')
+            $st = New-Object System.Collections.Stack
+            foreach ($r in @($job.BigRoots)) { if ($r) { $st.Push(([string]$r).TrimEnd('\') + $(if (([string]$r).Length -le 3) { '\' } else { '' })) } }
+            $seen = 0
+            while ($st.Count -gt 0) {
+                if ($sync.Cancel) { break }
+                if ((Get-Date) -gt $deadline) { $partial = $true; break }
+                $d = [string]$st.Pop()
+                $seen++; if (($seen % 200) -eq 0) { $sync.Status = "Gros fichiers : " + $d }
+                try {
+                    foreach ($fl in [IO.Directory]::EnumerateFiles($d)) {
+                        try {
+                            $fi = New-Object IO.FileInfo($fl)
+                            if ($fi.Length -lt 500MB) { continue }
+                            # fichier "en ligne uniquement" (OneDrive...) : il ne prend pas de place sur le disque
+                            if (([int]$fi.Attributes -band 0x441000) -ne 0) { continue }
+                            if ($fi.Name -match '^(pagefile|swapfile|hiberfil)\.sys$' -or $dlSet.Contains($fi.FullName)) { continue }
+                            $ext = $fi.Extension.ToLower()
+                            if ($personal -notcontains $ext) { continue }
+                            # Installateur : oui ; executable a cote de ses DLL (programme portable, jeu) : non
+                            if (($ext -eq '.exe' -or $ext -eq '.msi') -and $fi.Name -notmatch '(?i)setup|install|redist|update|patch|_x64|_x86') {
+                                $hasDll = $false; try { foreach ($x in [IO.Directory]::EnumerateFiles($fi.DirectoryName, '*.dll')) { $hasDll = $true; break } } catch {}
+                                if ($hasDll) { continue }
+                            }
+                            [void]$items.Add(@{ Path = $fi.FullName; Size = $fi.Length; Date = $fi.LastWriteTime }); $tot += $fi.Length
+                        } catch {}
+                    }
+                } catch {}
+                try {
+                    foreach ($sd in [IO.Directory]::EnumerateDirectories($d)) {
+                        try {
+                            $nm = [IO.Path]::GetFileName($sd)
+                            if ($nm -match '^(\$|System Volume Information$|WindowsApps$|Config\.Msi$|Recovery$)') { continue }
+                            if ($skip.Contains($sd.TrimEnd('\')) -or $dlSet.Contains($sd)) { continue }   # (dossier deja liste dans Telechargements)
+                            if (([IO.File]::GetAttributes($sd) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                            $st.Push($sd)
+                        } catch {}
+                    }
+                } catch {}
+            }
+            $top = @($items | Sort-Object { -[int64]$_.Size } | Select-Object -First 100)
+            $tt = [int64]0; foreach ($it in $top) { $tt += [int64]$it.Size }
+            Set-Res 'big' @{ Size = $tt; Items = $top; Partial = $partial }
+        }
+    } catch { $sync.Error = $_.Exception.Message }
+    finally { $sync.Status = ""; $sync.Done = $true }
+}
+
+# Disques internes : lettre, nom, type (SSD / disque dur), espace libre
+function Get-GBSpaceDrives {
+    $media = @{}
+    try {
+        $pds = @{}; foreach ($pd in @(Get-CimInstance -Namespace 'root/Microsoft/Windows/Storage' -ClassName MSFT_PhysicalDisk -ErrorAction Stop)) { $pds[[string]$pd.DeviceId] = [int]$pd.MediaType }
+        foreach ($pt in @(Get-CimInstance -Namespace 'root/Microsoft/Windows/Storage' -ClassName MSFT_Partition -ErrorAction Stop)) {
+            $dl = [string]$pt.DriveLetter; if (-not $dl -or $dl -eq [string][char]0) { continue }
+            $mt = $pds[[string]$pt.DiskNumber]; if ($mt -eq 4) { $media[$dl.ToUpper()] = 'SSD' } elseif ($mt -eq 3) { $media[$dl.ToUpper()] = 'Disque dur' }
+        }
+    } catch {}
+    $sysRoot = ($env:SystemDrive + '\').ToUpper()
+    $out = New-Object System.Collections.ArrayList
+    foreach ($dv in [IO.DriveInfo]::GetDrives()) {
+        try {
+            if ([string]$dv.DriveType -ne 'Fixed' -or -not $dv.IsReady) { continue }
+            $rt = $dv.RootDirectory.FullName.ToUpper(); $lt = $rt.Substring(0, 1)
+            [void]$out.Add([pscustomobject]@{ Root = $rt; Letter = $lt; Label = [string]$dv.VolumeLabel; Total = [int64]$dv.TotalSize; Free = [int64]$dv.AvailableFreeSpace
+                                              IsSys = ($rt -eq $sysRoot); Media = [string]$media[$lt] })
+        } catch {}
+    }
+    return @($out | Sort-Object Letter)
+}
+
+# Fichiers choisis dans la liste : Corbeille (par defaut) ou suppression definitive
+function Remove-GBSpaceFiles($items, [bool]$permanent, [string]$root) {
+    try { Add-Type -AssemblyName Microsoft.VisualBasic -ErrorAction Stop } catch {}
+    $ok = 0; $fail = 0; $freed = [int64]0; $errs = New-Object System.Collections.ArrayList
+    foreach ($it in @($items)) {
+        $p = [string]$it.Path
+        try {
+            if (-not $p.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { throw "hors du disque choisi" }
+            if (Test-GBProtectedPath $p @()) { throw "emplacement protege (Windows)" }
+            $isDir = [IO.Directory]::Exists($p)
+            if (-not $isDir -and -not [IO.File]::Exists($p)) { $ok++; continue }   # deja supprime
+            $len = [int64]$it.Size; if (-not $isDir) { $len = (New-Object IO.FileInfo($p)).Length }
+            $rec = $(if ($permanent) { [Microsoft.VisualBasic.FileIO.RecycleOption]::DeletePermanently } else { [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin })
+            if ($isDir) { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($p, [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, $rec) }
+            else { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p, [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, $rec) }
+            if ([IO.File]::Exists($p) -or [IO.Directory]::Exists($p)) { throw "utilise par un programme (ferme-le puis recommence)" }
+            $ok++; $freed += $len
+        } catch { $fail++; [void]$errs.Add(([IO.Path]::GetFileName($p) + " : " + $_.Exception.Message)) }
+    }
+    return @{ Ok = $ok; Fail = $fail; Freed = $freed; Errors = $errs }
+}
+
+function Show-GBSpaceWizard {
+    if ($Script:Boosted) {
+        [System.Windows.Forms.MessageBox]::Show("Arrete d'abord le boost : l'analyse des disques ralentirait ton jeu.", "GameBoost") | Out-Null
+        return
+    }
+    $k = [single]1.0; if ($Script:DpiScale) { $k = [single]$Script:DpiScale }
+    $sw = @{ Drive = $null; Drives = @(); Sync = $null; Task = $null; Rev = -1; Rows = @{}; Apps = @(); CleanSync = $null; CleanTask = $null; Page = 1; Cat = $null; LoadedProgs = $false; Progs = @(); Store = @() }
+    $f = New-GBDialog "Liberer de l'espace" 1000 700
+    $f.FormBorderStyle = "Sizable"; $f.MaximizeBox = $true; $f.MinimizeBox = $true; $f.MinimumSize = New-Object System.Drawing.Size(880, 580)
+    $null = Add-DlgLabel $f "Liberer de l'espace" 16 6 420 30 $fontPage $cYellow
+    $sw.Steps = @()
+    $sx = 16
+    foreach ($s in @("1  Choisir un disque", "2  Ce que tu peux liberer", "3  Choisir et supprimer")) { $sw.Steps += (Add-DlgLabel $f $s $sx 42 250 22 $fontBold $cMuted); $sx += 262 }
+    $btnBack = Add-DlgButton $f "< Retour" 852 8 116 28
+    $btnBack.Anchor = "Top, Right"; $btnBack.Visible = $false
+    $body = New-Object System.Windows.Forms.Panel
+    $body.Location = New-Object System.Drawing.Point(16, 72); $body.Size = New-Object System.Drawing.Size(952, 540); $body.Anchor = "Top, Bottom, Left, Right"
+    $f.Controls.Add($body)
+    $lblSt = Add-DlgLabel $f "" 16 620 700 22 $fontUI $cMuted
+    $lblSt.Anchor = "Bottom, Left, Right"
+    $pb = New-Object System.Windows.Forms.ProgressBar
+    $pb.Location = New-Object System.Drawing.Point(728, 624); $pb.Size = New-Object System.Drawing.Size(240, 14); $pb.Style = "Marquee"; $pb.Visible = $false; $pb.Anchor = "Bottom, Right"
+    $f.Controls.Add($pb)
+
+    # Une page = un panneau dessine a la taille de reference (952 x 540), mis a l'echelle du zoom Windows, puis etire dans la fenetre
+    $newPage = { $pg = New-Object System.Windows.Forms.Panel; $pg.Size = New-Object System.Drawing.Size(952, 540); $pg.BackColor = $cBg; return $pg }
+    $showPage = {
+        param($pg, [int]$num)
+        if ([math]::Abs($k - 1.0) -ge 0.01) {
+            $pg.Scale((New-Object System.Drawing.SizeF($k, $k)))
+            $stk = New-Object System.Collections.Stack; $stk.Push($pg)
+            while ($stk.Count -gt 0) { $c = $stk.Pop(); if ($c -is [System.Windows.Forms.ListView]) { foreach ($col in $c.Columns) { $col.Width = [int]($col.Width * $k) } }; foreach ($ch in $c.Controls) { $stk.Push($ch) } }
+        }
+        $old = @($body.Controls); $body.Controls.Clear(); foreach ($o in $old) { try { $o.Dispose() } catch {} }
+        $pg.Dock = "Fill"; $body.Controls.Add($pg)
+        $sw.Page = $num
+        for ($i = 0; $i -lt 3; $i++) { $sw.Steps[$i].ForeColor = $(if ($i + 1 -eq $num) { $cYellow } elseif ($i + 1 -lt $num) { $cText } else { $cMuted }) }
+        $btnBack.Visible = ($num -gt 1)
+    }
+    $lbl = { param($p, $t, $x, $y, $w, $h, $font, $color, $anchor) $l = New-Object System.Windows.Forms.Label; $l.Text = $t; $l.Location = New-Object System.Drawing.Point($x, $y); $l.Size = New-Object System.Drawing.Size($w, $h); $l.Font = $font; $l.ForeColor = $color; $l.BackColor = [System.Drawing.Color]::Transparent; if ($anchor) { $l.Anchor = $anchor }; $p.Controls.Add($l); return $l }
+    $btn = { param($p, $t, $x, $y, $w, $h, $color, $anchor) $b = New-GBButtonCtl; $b.Text = $t; $b.Location = New-Object System.Drawing.Point($x, $y); $b.Size = New-Object System.Drawing.Size($w, $h); if ($color) { $b.ForeColor = $color }; if ($anchor) { $b.Anchor = $anchor }; $p.Controls.Add($b); return $b }
+    # Barre d'occupation du disque (rouge sous 10 % libres, jaune sous 20 %)
+    $bar = {
+        param($p, $x, $y, $w, $h, $drv, $anchor)
+        $bp = New-Object System.Windows.Forms.Panel; $bp.Location = New-Object System.Drawing.Point($x, $y); $bp.Size = New-Object System.Drawing.Size($w, $h); if ($anchor) { $bp.Anchor = $anchor }
+        $bp.BackColor = $cDeep; Set-GBDoubleBuffered $bp
+        $bp.Tag = $drv
+        $bp.Add_Paint({
+            param($s, $e)
+            $dd = $s.Tag; if (-not $dd -or $dd.Total -le 0) { return }
+            $usedFr = [math]::Min(1.0, [math]::Max(0.0, 1.0 - ([double]$dd.Free / [double]$dd.Total)))
+            $freeFr = 1.0 - $usedFr
+            $col = $cGreen; if ($freeFr -lt 0.10) { $col = $cRed } elseif ($freeFr -lt 0.20) { $col = $cYellow }
+            $br = New-Object System.Drawing.SolidBrush($col)
+            $e.Graphics.FillRectangle($br, 0, 0, [int]($s.ClientSize.Width * $usedFr), $s.ClientSize.Height); $br.Dispose()
+        })
+        $p.Controls.Add($bp); return $bp
+    }
+    $driveTitle = { param($dd) $t = $dd.Letter + ":"; if ($dd.Label) { $t += "  " + $dd.Label } elseif ($dd.IsSys) { $t += "  Windows" } else { $t += "  Disque local" }; return $t }
+    $driveLine = {
+        param($dd)
+        $pct = 0; if ($dd.Total -gt 0) { $pct = [int](100 - 100 * [double]$dd.Free / [double]$dd.Total) }
+        return ((Format-GBSize $dd.Free) + " libres sur " + (Format-GBSize $dd.Total) + "  (" + $pct + " % utilises)")
+    }
+    $setStatus = { param($t, $c) $lblSt.Text = $t; if ($c) { $lblSt.ForeColor = $c } else { $lblSt.ForeColor = $cMuted } }
+
+    # ---------------- Etape 1 : les disques ----------------
+    $renderDrives = {
+        & $stopScan
+        $sw.Drives = @(Get-GBSpaceDrives)
+        $pg = & $newPage
+        $null = & $lbl $pg "Sur quel disque veux-tu faire de la place ? Clique sur un disque : GameBoost te montre tout ce que tu peux y liberer, sans rien supprimer." 0 0 952 40 $fontUI $cMuted "Top, Left, Right"
+        $fl = New-Object System.Windows.Forms.FlowLayoutPanel
+        $fl.Location = New-Object System.Drawing.Point(0, 48); $fl.Size = New-Object System.Drawing.Size(952, 492); $fl.Anchor = "Top, Bottom, Left, Right"; $fl.AutoScroll = $true; $fl.BackColor = $cBg
+        $pg.Controls.Add($fl)
+        foreach ($dd in $sw.Drives) {
+            $card = New-Object System.Windows.Forms.Panel
+            $card.Size = New-Object System.Drawing.Size(300, 150); $card.Margin = New-Object System.Windows.Forms.Padding(0, 0, 14, 14); $card.BackColor = $cPanel; $card.Cursor = [System.Windows.Forms.Cursors]::Hand
+            $card.Tag = $dd
+            $null = & $lbl $card (& $driveTitle $dd) 14 10 272 26 $fontBold $cText $null
+            $kind = @(); if ($dd.Media) { $kind += $dd.Media }; if ($dd.IsSys) { $kind += "disque de Windows" }
+            $null = & $lbl $card ($kind -join " - ") 14 38 272 20 $fontSmall $cMuted $null
+            $null = & $bar $card 14 66 272 14 $dd $null
+            $null = & $lbl $card (& $driveLine $dd) 14 88 272 20 $fontUI $cText $null
+            $hint = "Cliquer pour analyser"; $hc = $cMuted
+            if ($dd.Total -gt 0 -and ([double]$dd.Free / [double]$dd.Total) -lt 0.10) { $hint = "Presque plein : cliquer pour analyser"; $hc = $cRed }
+            $null = & $lbl $card $hint 14 116 272 20 $fontSmall $hc $null
+            $pick = { $c = $this; while ($c -and -not ($c.Parent -is [System.Windows.Forms.FlowLayoutPanel])) { $c = $c.Parent }; if ($c) { & $openDrive $c.Tag } }
+            $enter = { $c = $this; while ($c -and -not ($c.Parent -is [System.Windows.Forms.FlowLayoutPanel])) { $c = $c.Parent }; if ($c) { $c.BackColor = $cLine } }
+            $leave = { $c = $this; while ($c -and -not ($c.Parent -is [System.Windows.Forms.FlowLayoutPanel])) { $c = $c.Parent }; if ($c -and -not $c.ClientRectangle.Contains($c.PointToClient([System.Windows.Forms.Cursor]::Position))) { $c.BackColor = $cPanel } }
+            $card.Add_Click($pick); $card.Add_MouseEnter($enter); $card.Add_MouseLeave($leave)
+            foreach ($ch in $card.Controls) { $ch.Cursor = [System.Windows.Forms.Cursors]::Hand; $ch.Add_Click($pick); $ch.Add_MouseEnter($enter); $ch.Add_MouseLeave($leave) }
+            $fl.Controls.Add($card)
+        }
+        if ($sw.Drives.Count -eq 0) { $null = & $lbl $pg "Aucun disque interne trouve." 0 60 600 24 $fontUI $cYellow $null }
+        & $showPage $pg 1
+        & $setStatus ("" + $sw.Drives.Count + " disque(s) interne(s).") $null
+    }
+
+    # ---------------- Etape 2 : ce qu'on peut liberer ----------------
+    $sw.Cats = @(
+        @{ Id = 'apps'; L = 'Programmes et jeux'; D = "Installes sur ce disque, du plus lourd au plus leger. Desinstallation propre : desinstalleur officiel, puis recherche de tout ce qu'il laisse."; Risk = 'Tu choisis'; RC = $cCyan; B = 'Voir la liste' },
+        @{ Id = 'big'; L = 'Gros fichiers (500 Mo et plus)'; D = "Videos, images disque, archives, installateurs... Les dossiers des programmes ne sont pas fouilles (voir Programmes et jeux)."; Risk = 'Tu choisis'; RC = $cCyan; B = 'Voir la liste' },
+        @{ Id = 'downloads'; L = 'Telechargements de plus de 30 jours'; D = "Fichiers de ton dossier Telechargements que tu n'as pas touches depuis un mois (installateurs, archives...)."; Risk = 'Tu choisis'; RC = $cCyan; B = 'Voir la liste' },
+        @{ Id = 'recycle'; L = 'Corbeille de ce disque'; D = "Fichiers deja supprimes qui prennent encore de la place. Une fois videe, ils ne peuvent plus etre recuperes."; Risk = 'Definitif'; RC = $cYellow; B = 'Vider' },
+        @{ Id = 'temp'; L = "Fichiers temporaires et rapports d'erreurs"; D = "Temporaires de Windows et des programmes, mises a jour deja installees, rapports de plantage. Windows les recree si besoin."; Risk = 'Sans risque'; RC = $cGreen; B = 'Nettoyer'; Sys = $true },
+        @{ Id = 'cache'; L = 'Caches (shaders des jeux, miniatures)'; D = "Recrees automatiquement : le prochain lancement de tes jeux sera un peu plus long le temps de recompiler les shaders."; Risk = 'Se recree'; RC = $cGreen; B = 'Nettoyer'; Sys = $true },
+        @{ Id = 'hiber'; L = 'Mise en veille prolongee (hiberfil.sys)'; D = "Fichier de la taille d'une partie de ta RAM. Le desactiver coupe aussi le demarrage rapide de Windows (demarrage a froid un peu plus long)."; Risk = 'Tu choisis'; RC = $cCyan; B = 'Desactiver'; Sys = $true },
+        @{ Id = 'old'; L = 'Ancienne version de Windows'; D = "Gardee apres une grosse mise a jour pour pouvoir revenir en arriere. Windows la supprime lui-meme : GameBoost ouvre le bon reglage."; Risk = 'Sans risque'; RC = $cGreen; B = 'Ouvrir Windows' }
+    )
+    $sw.CleanGroups = @{
+        temp = @($Script:CleanTargets | Where-Object { @('usertemp', 'wintemp', 'wucache', 'docache', 'wer') -contains $_.Id })
+        cache = @($Script:CleanTargets | Where-Object { @('thumbs', 'dxcache', 'nvcache', 'amdcache', 'intelcache') -contains $_.Id })
+    }
+    $stopScan = {
+        if ($sw.Sync) { $sw.Sync.Cancel = $true }
+        if ($sw.Task) { Stop-BackgroundTask $sw.Task; $sw.Task = $null }
+        $pb.Visible = $false
+    }
+    $startScan = {
+        param($onlyIds)
+        $dd = $sw.Drive; if (-not $dd) { return }
+        if ($sw.Task) { & $stopScan }
+        $keep = @{}; $sizes = @{}
+        if ($onlyIds -and $sw.Sync) { foreach ($kk in @($sw.Sync.R.Keys)) { if (@($onlyIds) -notcontains $kk) { $keep[$kk] = $sw.Sync.R[$kk] } }; foreach ($kk in @($sw.Sync.AppSizes.Keys)) { $sizes[$kk] = $sw.Sync.AppSizes[$kk] } }
+        $sync = [hashtable]::Synchronized(@{ Done = $false; Error = $null; Status = "Analyse..."; Cancel = $false; Rev = 0
+                                              R = [hashtable]::Synchronized($keep); AppSizes = [hashtable]::Synchronized($sizes) })
+        $dl = $null; try { $dl = (New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path } catch {}
+        if (-not $dl) { $dl = Join-Path $env:USERPROFILE 'Downloads' }
+        if (-not ($dl -and $dl.StartsWith($dd.Root, [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $dl))) { $dl = $null }
+        $excl = New-Object System.Collections.ArrayList
+        foreach ($a in $sw.Apps) { if ($a.Dir) { [void]$excl.Add([string]$a.Dir) } }
+        # (OneDrive : supprimer un fichier synchronise le supprime aussi dans le cloud, on n'y touche pas)
+        foreach ($p in @($env:windir, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData, (Join-Path $env:USERPROFILE 'AppData'), $env:OneDrive, $env:OneDriveConsumer, $env:OneDriveCommercial)) { if ($p) { [void]$excl.Add($p) } }
+        foreach ($n in @('Program Files', 'Program Files (x86)', 'ProgramData', 'Windows', 'SteamLibrary', 'XboxGames', 'Epic Games')) { [void]$excl.Add((Join-Path $dd.Root $n)) }
+        $roots = @($dd.Root); if ($dd.IsSys) { $roots = @($env:USERPROFILE) }
+        $job = @{ Root = $dd.Root; IsSys = [bool]$dd.IsSys; Sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; Only = @($onlyIds)
+                  Clean = $sw.CleanGroups; Downloads = $dl; BigRoots = $roots; Exclude = @($excl)
+                  Apps = @($sw.Apps | ForEach-Object { @{ Id = $_.Id; Name = $_.App.Name; Dir = $_.Dir; SizeMo = $_.App.SizeMo } }) }
+        foreach ($id in @($onlyIds)) { if ($id) { $sync.R.Remove($id) } }
+        $sw.Sync = $sync; $sw.Rev = -1
+        $sw.Task = Start-BackgroundTask $Script:SpaceScanScript $sync $job
+        $pb.Visible = $true
+        $poll.Start()
+    }
+    $loadApps = {
+        param($dd)
+        if (-not $sw.LoadedProgs) {
+            & $setStatus "Lecture des programmes installes..." $cText; [System.Windows.Forms.Application]::DoEvents()
+            $sw.Progs = @(Get-GBInstalledPrograms)
+            & $setStatus "Lecture des applis du Microsoft Store..." $cText; [System.Windows.Forms.Application]::DoEvents()
+            $sw.Store = @(); try { $sw.Store = @(Get-GBStoreApps) } catch {}
+            $sw.LoadedProgs = $true
+        }
+        $list = New-Object System.Collections.ArrayList
+        foreach ($a in @($sw.Progs) + @($sw.Store)) {
+            $dir = [string]$a.Dir
+            if (-not $dir -or -not $dir.StartsWith($dd.Root, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            $id = [string]$a.Key; if ($a.Kind -eq 'Store') { $id = 'store:' + [string]$a.PkgFamily }
+            [void]$list.Add(@{ Id = $id; App = $a; Dir = $dir })
+        }
+        $sw.Apps = @($list)
+    }
+    $openDrive = {
+        param($dd)
+        $sw.Drive = $dd
+        & $loadApps $dd
+        & $renderOverview
+        & $startScan $null
+    }
+    $catSize = { param($id) if ($sw.Sync -and $sw.Sync.R.ContainsKey($id)) { return [int64]$sw.Sync.R[$id].Size }; return $null }
+    $renderOverview = {
+        $dd = $sw.Drive
+        $pg = & $newPage
+        $null = & $lbl $pg (& $driveTitle $dd) 0 0 520 28 $fontPage $cText "Top, Left"
+        $sw.LblDrive = & $lbl $pg (& $driveLine $dd) 0 32 520 22 $fontUI $cMuted "Top, Left"
+        $sw.Bar = & $bar $pg 540 10 412 16 $dd "Top, Left, Right"
+        $sw.LblTotal = & $lbl $pg "Analyse en cours..." 540 32 412 22 $fontBold $cYellow "Top, Left, Right"
+        $sw.LblTotal.TextAlign = "TopRight"
+        $lp = New-Object System.Windows.Forms.Panel
+        $lp.Location = New-Object System.Drawing.Point(0, 64); $lp.Size = New-Object System.Drawing.Size(952, 476); $lp.Anchor = "Top, Bottom, Left, Right"; $lp.AutoScroll = $true; $lp.BackColor = $cBg
+        Set-GBDoubleBuffered $lp
+        $pg.Controls.Add($lp)
+        $sw.List = $lp; $sw.Rows = @{}
+        $y = 0
+        foreach ($c in $sw.Cats) {
+            if ($c.Sys -and -not $dd.IsSys) { continue }
+            $row = New-Object System.Windows.Forms.Panel
+            $row.Location = New-Object System.Drawing.Point(0, $y); $row.Size = New-Object System.Drawing.Size(930, 70); $row.Anchor = "Top, Left, Right"; $row.BackColor = $cPanel
+            $row.Tag = $c
+            $null = & $lbl $row $c.L 14 8 560 22 $fontBold $cText "Top, Left, Right"
+            $null = & $lbl $row $c.D 14 31 590 36 $fontSmall $cMuted "Top, Left, Right"
+            $sz = & $lbl $row "calcul..." 600 8 140 26 $fontBold $cMuted "Top, Right"; $sz.TextAlign = "TopRight"
+            $rk = & $lbl $row $c.Risk 600 38 140 20 $fontSmall $c.RC "Top, Right"; $rk.TextAlign = "TopRight"
+            $b = & $btn $row $c.B 756 18 160 34 $null "Top, Right"
+            $b.Tag = $c.Id; $b.Enabled = $false
+            $b.Add_Click({ & $runCat ([string]$this.Tag) })
+            $lp.Controls.Add($row)
+            $sw.Rows[$c.Id] = @{ Row = $row; Size = $sz; Btn = $b; Cat = $c }
+            $y += 78
+        }
+        & $showPage $pg 2
+        & $refreshRows
+    }
+    $refreshRows = {
+        if ($sw.Page -ne 2 -or -not $sw.Rows) { return }
+        $sum = [int64]0; $appsSum = [int64]0; $pending = 0
+        foreach ($id in @($sw.Rows.Keys)) {
+            $r = $sw.Rows[$id]; $v = & $catSize $id
+            if ($null -eq $v) {
+                $r.Btn.Enabled = $false; $r.Size.ForeColor = $cMuted
+                if ($sw.Sync -and $sw.Sync.Done) { $r.Size.Text = "?" } else { $r.Size.Text = "calcul..."; $pending++ }
+                continue
+            }
+            $txt = Format-GBSize $v
+            if ($id -eq 'apps') { $txt = $(if ($v -gt 0) { Format-GBSize $v } else { "aucun" }); $cnt = [int]$sw.Sync.R['apps'].N; if ($cnt -gt 0) { $txt = "" + $cnt + " - " + $txt } }
+            if ($id -eq 'big' -and $sw.Sync.R['big'].Partial) { $txt = "> " + $txt }
+            $r.Size.Text = $txt
+            $r.Size.ForeColor = $(if ($v -ge 1GB) { $cYellow } elseif ($v -gt 0) { $cText } else { $cMuted })
+            $r.Btn.Enabled = ($v -gt 0 -or ($id -eq 'apps' -and $sw.Apps.Count -gt 0))
+            if ($id -eq 'apps') { $appsSum = $v } else { $sum += $v }
+        }
+        if ($pending -gt 0) { $sw.LblTotal.Text = "Analyse en cours... deja " + (Format-GBSize $sum) + " a liberer" }
+        else { $t = "Jusqu'a " + (Format-GBSize $sum) + " a liberer"; if ($appsSum -gt 0) { $t += " + " + (Format-GBSize $appsSum) + " de programmes" }; $sw.LblTotal.Text = $t }
+    }
+    # Une fois tout mesure : les lignes les plus lourdes en premier, celles qui sont vides en dernier (grisees)
+    $sortRows = {
+        if ($sw.Page -ne 2 -or -not $sw.Rows -or -not $sw.Sync -or -not $sw.Sync.Done) { return }
+        $ord = @($sw.Rows.Values | Sort-Object @{ Expression = { $v = & $catSize $_.Cat.Id; if ($null -eq $v) { 0 } else { -[double]$v } } })
+        $sw.List.SuspendLayout()
+        $y = -$sw.List.VerticalScroll.Value
+        foreach ($r in $ord) {
+            $v = & $catSize $r.Cat.Id
+            $hide = (($r.Cat.Id -eq 'hiber' -or $r.Cat.Id -eq 'old') -and $v -eq 0)
+            $r.Row.Visible = -not $hide
+            if ($hide) { continue }
+            $r.Row.Top = $y; $y += [int](78 * $k)
+            foreach ($ch in $r.Row.Controls) { if ($ch -is [System.Windows.Forms.Label] -and $ch.Font -eq $fontBold -and $ch.Left -lt [int](100 * $k)) { $ch.ForeColor = $(if ($v -gt 0 -or $r.Cat.Id -eq 'apps') { $cText } else { $cMuted }) } }
+        }
+        $sw.List.ResumeLayout()
+    }
+    $poll = New-Object System.Windows.Forms.Timer
+    $poll.Interval = 300
+    $poll.Add_Tick({
+        $sy = $sw.Sync
+        if ($sy) {
+            if ($sy.Rev -ne $sw.Rev) { $sw.Rev = $sy.Rev; & $refreshRows; if ($sw.Page -eq 3 -and $sw.Cat -eq 'apps') { & $fillApps } }
+            if (-not $sy.Done) { if ($sy.Status) { & $setStatus $sy.Status $cText } }
+            elseif ($sw.Task) {
+                Stop-BackgroundTask $sw.Task; $sw.Task = $null; $pb.Visible = $false
+                if ($sy.Error) { & $setStatus ("Analyse incomplete : " + $sy.Error) $cYellow } else { & $setStatus "Analyse terminee. Choisis une ligne pour voir le detail ou liberer la place." $cGreen }
+                & $refreshRows; & $sortRows
+                if ($sw.Page -eq 3 -and $sw.Cat -eq 'apps') { & $fillApps }
+            }
+        }
+        $cs = $sw.CleanSync
+        if ($cs -and $sw.CleanTask) {
+            if (-not $cs.Done) { if ($cs.Status) { & $setStatus $cs.Status $cText } }
+            else {
+                Stop-BackgroundTask $sw.CleanTask; $sw.CleanTask = $null; $pb.Visible = $false; $body.Enabled = $true
+                $fr = [int64]0; foreach ($ln in @($cs.Lines)) { $fr += [int64]$ln.Freed }
+                Log ("Liberer de l'espace (" + $sw.Drive.Letter + ":) : nettoyage, " + (Format-GBSize $fr) + " liberes")
+                & $setStatus ((Format-GBSize $fr) + " liberes. Les fichiers utilises en ce moment ont ete gardes.") $cGreen
+                & $refreshDrive; & $startScan @('temp', 'cache', 'recycle')
+            }
+        }
+        if (-not $sw.Task -and -not $sw.CleanTask) { $poll.Stop() }
+    })
+    $refreshDrive = {
+        try {
+            $di = New-Object IO.DriveInfo($sw.Drive.Root); $sw.Drive.Free = [int64]$di.AvailableFreeSpace; $sw.Drive.Total = [int64]$di.TotalSize
+            if ($sw.LblDrive -and -not $sw.LblDrive.IsDisposed) { $sw.LblDrive.Text = & $driveLine $sw.Drive; $sw.Bar.Invalidate() }
+        } catch {}
+    }
+
+    # ---------------- Actions de l'etape 2 ----------------
+    $runCat = {
+        param([string]$id)
+        $dd = $sw.Drive; $v = & $catSize $id
+        switch ($id) {
+            'apps' { & $renderApps }
+            'big' { & $renderFiles 'big' }
+            'downloads' { & $renderFiles 'downloads' }
+            'recycle' {
+                $q = "Vider la Corbeille du disque " + $dd.Letter + ": (" + (Format-GBSize $v) + ") ?`r`n`r`nLes fichiers ne pourront plus etre recuperes."
+                if ([System.Windows.Forms.MessageBox]::Show($q, "GameBoost - Liberer de l'espace", "YesNo", "Warning") -ne "Yes") { return }
+                & $setStatus "Vidage de la Corbeille..." $cText; $f.Cursor = [System.Windows.Forms.Cursors]::WaitCursor; [System.Windows.Forms.Application]::DoEvents()
+                try { Clear-RecycleBin -DriveLetter $dd.Letter -Force -ErrorAction Stop } catch { try { Log ("Corbeille " + $dd.Letter + ": : " + $_.Exception.Message) } catch {} }
+                $f.Cursor = [System.Windows.Forms.Cursors]::Default
+                Log ("Liberer de l'espace (" + $dd.Letter + ":) : Corbeille videe (" + (Format-GBSize $v) + ")")
+                & $refreshDrive; & $startScan @('recycle')
+            }
+            { $_ -eq 'temp' -or $_ -eq 'cache' } {
+                $grp = @($sw.CleanGroups[$id])
+                $q = "Nettoyer " + (Format-GBSize $v) + " ?`r`n`r`n- " + (@($grp | ForEach-Object { $_.L }) -join "`r`n- ") + "`r`n`r`nLes fichiers utilises en ce moment sont gardes."
+                if ($id -eq 'cache') { $q += "`r`n`r`nLe prochain lancement de tes jeux sera un peu plus long (ils recompilent leurs shaders)." }
+                if ([System.Windows.Forms.MessageBox]::Show($q, "GameBoost - Liberer de l'espace", "YesNo", "Question") -ne "Yes") { return }
+                $sw.CleanSync = [hashtable]::Synchronized(@{ Done = $false; Error = $null; Status = "Nettoyage..."; Lines = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList)) })
+                $body.Enabled = $false; $pb.Visible = $true
+                $sw.CleanTask = Start-BackgroundTask $Script:CleanScript $sw.CleanSync @{ Op = 'clean'; Targets = $grp }
+                $poll.Start()
+            }
+            'hiber' {
+                $q = "Desactiver la mise en veille prolongee ? (" + (Format-GBSize $v) + " liberes)`r`n`r`n- Le menu Arreter ne propose plus 'Veille prolongee'.`r`n- Le demarrage rapide de Windows est coupe : un demarrage a froid prend quelques secondes de plus.`r`n- La mise en veille normale continue de marcher.`r`n`r`nPour revenir en arriere : commande 'powercfg /h on' en administrateur."
+                if ([System.Windows.Forms.MessageBox]::Show($q, "GameBoost - Liberer de l'espace", "YesNo", "Question") -ne "Yes") { return }
+                & powercfg.exe /hibernate off 2>$null | Out-Null
+                if ($LASTEXITCODE -eq 0) { Log ("Liberer de l'espace : mise en veille prolongee desactivee (" + (Format-GBSize $v) + ")"); & $setStatus "Mise en veille prolongee desactivee." $cGreen }
+                else { & $setStatus ("Windows a refuse (code " + $LASTEXITCODE + ").") $cYellow }
+                & $refreshDrive; & $startScan @('hiber')
+            }
+            'old' {
+                [System.Windows.Forms.MessageBox]::Show(("Windows va ouvrir Stockage. Clique sur 'Fichiers temporaires', coche 'Installation(s) precedente(s) de Windows', puis 'Supprimer les fichiers'.`r`n`r`nTu ne pourras plus revenir a la version precedente de Windows."), "GameBoost - Liberer de l'espace") | Out-Null
+                try { Start-Process 'ms-settings:storagesense' } catch {}
+            }
+        }
+    }
+
+    # ---------------- Etape 3 : programmes ----------------
+    $renderApps = {
+        $sw.Cat = 'apps'
+        $pg = & $newPage
+        $null = & $lbl $pg ("Programmes et jeux installes sur " + $sw.Drive.Letter + ":, du plus lourd au plus leger. Choisis-en un puis 'Desinstaller' : son desinstalleur officiel se lance, " +
+                            "puis GameBoost cherche ce qu'il laisse et te montre la liste avant de supprimer quoi que ce soit.") 0 0 952 40 $fontUI $cMuted "Top, Left, Right"
+        $lv = New-Object System.Windows.Forms.ListView
+        $lv.Location = New-Object System.Drawing.Point(0, 46); $lv.Size = New-Object System.Drawing.Size(952, 434); $lv.Anchor = "Top, Bottom, Left, Right"; $lv.MultiSelect = $false
+        foreach ($c in @(@('Nom', 320), @('Taille', 100), @('Editeur', 190), @('Installe le', 100), @('Dossier', 240))) { [void]$lv.Columns.Add($c[0], $c[1]) }
+        Set-GBListViewStyle $lv
+        $pg.Controls.Add($lv); $sw.AppsLv = $lv
+        $bUn = & $btn $pg "DESINSTALLER EN PROFONDEUR" 0 494 280 36 $cYellow "Bottom, Left"
+        $bUn.Font = $fontHud
+        $bDir = & $btn $pg "Ouvrir le dossier" 290 494 170 36 $null "Bottom, Left"
+        $null = & $lbl $pg "Gris = composant partage (pilote, runtime, anti-triche) : a garder sauf si tu sais pourquoi." 470 502 482 22 $fontSmall $cMuted "Bottom, Left, Right"
+        $bUn.Add_Click({ & $deepOne })
+        $lv.Add_DoubleClick({ & $deepOne })
+        $bDir.Add_Click({ if ($sw.AppsLv.SelectedItems.Count -gt 0) { $d0 = $sw.AppsLv.SelectedItems[0].Tag.Dir; if (Test-GBPathExists $d0) { Start-Process explorer.exe -ArgumentList ("`"" + $d0 + "`"") } } })
+        & $showPage $pg 3
+        & $fillApps
+    }
+    $fillApps = {
+        $lv = $sw.AppsLv; if (-not $lv -or $lv.IsDisposed) { return }
+        $selId = $null; if ($lv.SelectedItems.Count -gt 0) { $selId = $lv.SelectedItems[0].Tag.Id }
+        $sizes = @{}; if ($sw.Sync) { $sizes = $sw.Sync.AppSizes }
+        $lv.BeginUpdate(); $lv.Items.Clear()
+        foreach ($a in @($sw.Apps | Sort-Object @{ Expression = { $s0 = $sizes[$_.Id]; if ($null -eq $s0) { [double]$_.App.SizeMo * 1MB } else { [double]$s0 } }; Descending = $true }, @{ Expression = { $_.App.Name } })) {
+            $it = New-Object System.Windows.Forms.ListViewItem([string]$a.App.Name)
+            $s0 = $sizes[$a.Id]; $st = "..."
+            if ($null -ne $s0 -and $s0 -gt 0) { $st = Format-GBSize ([int64]$s0) } elseif ($null -ne $s0) { $st = "?" } elseif ($a.App.SizeMo -gt 0) { $st = "~" + (Format-GBSize ([int64]([double]$a.App.SizeMo * 1MB))) }
+            [void]$it.SubItems.Add($st); [void]$it.SubItems.Add([string]$a.App.Publisher)
+            $ds = ""; if ($a.App.Date) { $ds = $a.App.Date.ToString('dd/MM/yyyy') }
+            [void]$it.SubItems.Add($ds); [void]$it.SubItems.Add([string]$a.Dir)
+            if ($a.App.Name -match $Script:SensitiveApps) { $it.ForeColor = $cMuted } elseif ($null -ne $s0 -and $s0 -ge 10GB) { $it.ForeColor = $cYellow }
+            $it.Tag = $a
+            [void]$lv.Items.Add($it)
+            if ($selId -and $a.Id -eq $selId) { $it.Selected = $true }
+        }
+        $lv.EndUpdate()
+        if ($Script:UiOK -and $lv.Columns.Count -gt 0) { $lv.Columns[$lv.Columns.Count - 1].Width = -2 }
+        if ($lv.Items.Count -eq 0) { & $setStatus ("Aucun programme installe sur " + $sw.Drive.Letter + ": (ou Windows ne connait pas leur dossier).") $cMuted }
+    }
+    $deepOne = {
+        $lv = $sw.AppsLv
+        if ($lv.SelectedItems.Count -eq 0) { [System.Windows.Forms.MessageBox]::Show("Choisis d'abord un programme dans la liste.", "GameBoost") | Out-Null; return }
+        $a = $lv.SelectedItems[0].Tag
+        if ($Script:Boosted) { [System.Windows.Forms.MessageBox]::Show("Arrete d'abord le boost (un desinstalleur a besoin de Windows Installer et des services).", "GameBoost") | Out-Null; return }
+        & $stopScan
+        $key = [string]$a.App.Key; if ($a.App.Kind -eq 'Store') { $key = [string]$a.App.PkgFamily }
+        try { Show-DeepUninstall -Drive $sw.Drive.Letter -SelectKey $key -Store:($a.App.Kind -eq 'Store') -AutoStart } catch { try { Log ("Liberer de l'espace : " + $_.Exception.Message) } catch {} }
+        # Le programme a peut-etre disparu, ses restes sont dans la Corbeille : on remesure
+        $sw.LoadedProgs = $false; & $loadApps $sw.Drive
+        & $refreshDrive; & $fillApps; & $startScan @('apps', 'recycle', 'big')
+    }
+
+    # ---------------- Etape 3 : fichiers ----------------
+    $renderFiles = {
+        param([string]$id)
+        $sw.Cat = $id
+        $res = $sw.Sync.R[$id]
+        $pg = & $newPage
+        $intro = "Gros fichiers trouves sur " + $sw.Drive.Letter + ":. Coche ceux dont tu n'as plus besoin."
+        if ($id -eq 'downloads') { $intro = "Fichiers et dossiers de Telechargements auxquels rien n'a change depuis plus de 30 jours. Coche ceux dont tu n'as plus besoin (un dossier part en entier)." }
+        else { $intro += " Seulement des fichiers personnels (videos, images disque, archives, installateurs...) : jamais les fichiers d'un jeu ou d'un programme." }
+        if ($res.Partial) { $intro += " (Recherche arretee apres 2 min 30 : les plus gros fichiers trouves sont affiches.)" }
+        $null = & $lbl $pg $intro 0 0 952 40 $fontUI $cMuted "Top, Left, Right"
+        $lv = New-Object System.Windows.Forms.ListView
+        $lv.Location = New-Object System.Drawing.Point(0, 46); $lv.Size = New-Object System.Drawing.Size(952, 390); $lv.Anchor = "Top, Bottom, Left, Right"; $lv.CheckBoxes = $true
+        foreach ($c in @(@('Nom', 300), @('Taille', 90), @('Modifie le', 100), @('Emplacement', 440))) { [void]$lv.Columns.Add($c[0], $c[1]) }
+        Set-GBListViewStyle $lv
+        foreach ($it in @($res.Items)) {
+            $nm0 = [IO.Path]::GetFileName([string]$it.Path); if ($it.IsDir) { $nm0 = "[dossier] " + $nm0 }
+            $li = New-Object System.Windows.Forms.ListViewItem($nm0)
+            [void]$li.SubItems.Add((Format-GBSize ([int64]$it.Size))); [void]$li.SubItems.Add(([datetime]$it.Date).ToString('dd/MM/yyyy'))
+            [void]$li.SubItems.Add([IO.Path]::GetDirectoryName([string]$it.Path))
+            $li.Tag = $it
+            [void]$lv.Items.Add($li)
+        }
+        if ($Script:UiOK -and $lv.Columns.Count -gt 0) { $lv.Columns[$lv.Columns.Count - 1].Width = -2 }
+        $pg.Controls.Add($lv)
+        $tot = & $lbl $pg "" 0 442 952 22 $fontBold $cText "Bottom, Left, Right"
+        $chkPerm = New-GBToggleCtl "Supprimer definitivement (sans passer par la Corbeille)" $false
+        $chkPerm.Location = New-Object System.Drawing.Point(0, 466); $chkPerm.Size = New-Object System.Drawing.Size(440, 24); $chkPerm.Anchor = "Bottom, Left"
+        $pg.Controls.Add($chkPerm)
+        $null = & $lbl $pg "Corbeille : tu peux recuperer les fichiers, mais la place n'est rendue qu'une fois la Corbeille videe (etape 2)." 450 468 502 22 $fontSmall $cMuted "Bottom, Left, Right"
+        $bAll = & $btn $pg "Tout cocher" 0 498 120 34 $null "Bottom, Left"
+        $bNone = & $btn $pg "Tout decocher" 128 498 130 34 $null "Bottom, Left"
+        $bLoc = & $btn $pg "Ouvrir l'emplacement" 266 498 180 34 $null "Bottom, Left"
+        $bDel = & $btn $pg "SUPPRIMER LA SELECTION" 700 498 252 34 $cRed "Bottom, Right"
+        $bDel.Font = $fontHud
+        $sw.FilesLv = $lv; $sw.FilesPerm = $chkPerm; $sw.FilesTot = $tot
+        $lv.Add_ItemChecked({ & $updFiles })
+        $bAll.Add_Click({ $sw.FilesLv.BeginUpdate(); foreach ($li in $sw.FilesLv.Items) { $li.Checked = $true }; $sw.FilesLv.EndUpdate() })
+        $bNone.Add_Click({ $sw.FilesLv.BeginUpdate(); foreach ($li in $sw.FilesLv.Items) { $li.Checked = $false }; $sw.FilesLv.EndUpdate() })
+        $bLoc.Add_Click({ $li = @(@($sw.FilesLv.SelectedItems) + @($sw.FilesLv.CheckedItems)) | Select-Object -First 1; if ($li) { Start-Process explorer.exe -ArgumentList ("/select,`"" + $li.Tag.Path + "`"") } })
+        $bDel.Add_Click({ & $deleteFiles })
+        & $showPage $pg 3
+        & $updFiles
+    }
+    $updFiles = {
+        $n = 0; $sz0 = [int64]0
+        foreach ($li in $sw.FilesLv.CheckedItems) { $n++; $sz0 += [int64]$li.Tag.Size }
+        $sw.FilesTot.Text = "" + $n + " element(s) coche(s) : " + (Format-GBSize $sz0)
+    }
+    $deleteFiles = {
+        $lv = $sw.FilesLv
+        $sel = @($lv.CheckedItems | ForEach-Object { $_.Tag })
+        if ($sel.Count -eq 0) { [System.Windows.Forms.MessageBox]::Show("Coche au moins un element.", "GameBoost") | Out-Null; return }
+        $s = [int64]0; foreach ($it in $sel) { $s += [int64]$it.Size }
+        $perm = [bool]$sw.FilesPerm.Checked
+        $names = @($sel | Select-Object -First 12 | ForEach-Object { "- " + [IO.Path]::GetFileName([string]$_.Path) }); if ($sel.Count -gt 12) { $names += ("... et " + ($sel.Count - 12) + " autre(s)") }
+        $q = "Supprimer " + $sel.Count + " element(s) (" + (Format-GBSize $s) + ") ?`r`n`r`n" + ($names -join "`r`n")
+        if ($perm) { $q += "`r`n`r`nSUPPRESSION DEFINITIVE : ils ne pourront pas etre recuperes." } else { $q += "`r`n`r`nIls vont dans la Corbeille (recuperables). Vide-la ensuite pour rendre la place." }
+        if ([System.Windows.Forms.MessageBox]::Show($q, "GameBoost - Liberer de l'espace", "YesNo", $(if ($perm) { "Warning" } else { "Question" })) -ne "Yes") { return }
+        $f.Cursor = [System.Windows.Forms.Cursors]::WaitCursor; & $setStatus "Suppression..." $cText; [System.Windows.Forms.Application]::DoEvents()
+        $r = Remove-GBSpaceFiles $sel $perm $sw.Drive.Root
+        $f.Cursor = [System.Windows.Forms.Cursors]::Default
+        $how = $(if ($perm) { "supprime(s) definitivement" } else { "mis a la Corbeille" })
+        Log ("Liberer de l'espace (" + $sw.Drive.Letter + ":) : " + $r.Ok + " element(s) " + $how + " (" + (Format-GBSize $r.Freed) + "), " + $r.Fail + " echec(s)")
+        $msg = "" + $r.Ok + " element(s) " + $how + " (" + (Format-GBSize $r.Freed) + ")."
+        if (-not $perm -and $r.Freed -gt 0) { $msg += "`r`n`r`nLa place sera rendue quand tu videras la Corbeille de " + $sw.Drive.Letter + ": (etape 2, ligne Corbeille)." }
+        if ($r.Fail -gt 0) { $msg += "`r`n`r`n" + $r.Fail + " echec(s) :`r`n" + (@($r.Errors | Select-Object -First 8) -join "`r`n") }
+        [System.Windows.Forms.MessageBox]::Show($msg, "GameBoost - Liberer de l'espace") | Out-Null
+        $cat = $sw.Cat
+        & $refreshDrive; & $renderOverview; & $startScan @($cat, 'recycle')
+    }
+
+    $btnBack.Add_Click({
+        if ($sw.CleanTask) { return }
+        if ($sw.Page -eq 3) { $sw.Cat = $null; & $renderOverview; & $refreshRows; & $sortRows }
+        elseif ($sw.Page -eq 2) { & $renderDrives }
+    })
+    $f.Add_FormClosing({ param($sender, $e) if ($sw.CleanTask) { [System.Windows.Forms.MessageBox]::Show("Nettoyage en cours : attends la fin.", "GameBoost") | Out-Null; $e.Cancel = $true } })
+    $f.Add_Shown({ & $renderDrives })
+    $Script:BusyDepth++     # pas de boost automatique pendant l'analyse ou un nettoyage
+    try { [void]$f.ShowDialog($form) }
+    finally {
+        $poll.Stop(); & $stopScan; $poll.Dispose(); $f.Dispose()
         $Script:BusyDepth--
         Update-BoostButton
     }
@@ -16085,6 +16775,7 @@ function Register-GBCoreActions {
     Register-GBAction -Id 'games.add' -Label 'Ajouter un jeu (.exe)...' -Menu 'Jeux' -Order 200 -Run { [void](Invoke-GBClick $btnBrowse) }
     # Outils
     Register-GBAction -Id 'tools.wincfg' -Label 'Config Windows...' -Menu 'Outils' -Order 100 -Run { if (-not (Invoke-GBClick $btnWinCfg)) { Show-WindowsConfig; Update-GBTurboCap } }
+    Register-GBAction -Id 'tools.space' -Label "Liberer de l'espace (par disque)..." -Menu 'Outils' -Order 95 -Description "Choisir un disque et voir ce qui y prend de la place : programmes et jeux, gros fichiers, vieux telechargements, Corbeille, temporaires." -Run { Show-GBSpaceWizard }
     Register-GBAction -Id 'tools.uninstall' -Label 'Desinstallation profonde...' -Menu 'Outils' -Order 100 -Run { Show-DeepUninstall }
     Register-GBAction -Id 'tools.drivers' -Label 'Pilotes et mises a jour...' -Menu 'Outils' -Order 100 -Run { Show-DriverCenter }
     Register-GBAction -Id 'tools.diag' -Label 'Diagnostic du PC...' -Menu 'Outils' -Order 200 -Run { Show-Diagnostic }
@@ -17057,7 +17748,7 @@ $btnPurge.Add_Click({
 $btnExport.Add_Click({ Export-ClaudeReport })
 $btnDrivers.Add_Click({ Show-DriverCenter })
 $btnWinCfg.Add_Click({ Show-WindowsConfig; if ($Script:TileLevel) { Update-GBHomeTiles }; Update-GBTurboCap })
-$btnUninst.Add_Click({ Show-DeepUninstall })
+$btnUninst.Add_Click({ Show-GBSpaceWizard })
 $btnGames.Add_Click({ Show-GameHub })
 $chkMeasure.Add_CheckedChanged({ if (-not $Script:Boosted) { Sync-ConfigFromUI; Update-BoostButton } })
 
@@ -19175,7 +19866,8 @@ $Script:SearchNeeds = @(
     @{ P = 'micro'; Why = "Micro : le couper ou le remettre, ou choisir le micro de chaque application."; To = @('snd.micmute', 'snd.panel') },
     @{ P = 'casque|enceinte|haut.?parleur|ecouteur'; Why = "Changer de sortie audio (casque, enceintes, ecran)."; To = @('snd.nextout', 'snd.panel') },
     @{ P = 'musique|jazz|rock|basses|aigus|egalis|equali'; Why = "Egaliseur : un profil par style de musique ou de jeu."; To = @('snd.panel') },
-    @{ P = 'espace|place|disque plein|nettoy|liberer|stockage'; Why = "Liberer de la place : nettoyage de Windows et desinstallation complete."; To = @('tools.wincfg', 'tools.uninstall') },
+    @{ P = 'espace|place|disque|nettoy|liberer|stockage|plein|gros fichier|telechargement|corbeille|go libre'; Why = "Liberer de la place : choisis un disque, vois ce qui prend de la place, supprime ce que tu veux."; To = @('tools.space', 'tools.uninstall', 'tools.wincfg') },
+    @{ P = 'desinstall|supprim.*(jeu|programme|logiciel|appli)|enlever.*(jeu|programme|logiciel)'; Why = "Desinstaller proprement : par disque (du plus lourd au plus leger) ou directement un programme et tous ses restes."; To = @('tools.space', 'tools.uninstall') },
     @{ P = 'batterie|autonomie|economi'; Why = "Autonomie : turbo coupe hors jeu et carte graphique en ECO."; To = @('turbo.toggle', 'gpu.toggle', 'set.power') },
     @{ P = '(eteind|noir|deuxieme|second|autre|rallum).*ecran|ecran.*(eteind|noir|deuxieme|second|rallum)'; Why = "Eteindre ou rallumer un ecran."; To = @('screen.panel', 'screen.allon') },
     @{ P = 'lumino|sombre|trop clair|eblou'; Why = "Luminosite de l'ecran."; To = @('display.bright.up', 'display.bright.down', 'tray.panel') },
@@ -20336,7 +21028,7 @@ function Build-GBLayoutNexus {
     $tiles = New-Object System.Collections.ArrayList
     [void]$tiles.Add(@($btnWinCfg, "CONFIG WINDOWS", "Confidentialite, pubs, applis, nettoyage.", $cViolet))
     [void]$tiles.Add(@($btnGames, "MES PARTIES", "Historique, FPS, overlay, sauvegardes.", $cCyan))
-    [void]$tiles.Add(@($btnUninst, "DESINSTALLATION PROFONDE", "Un programme et tous ses restes.", $cYellow))
+    [void]$tiles.Add(@($btnUninst, "LIBERER DE L'ESPACE", "Par disque : programmes, gros fichiers, temporaires.", $cYellow))
     [void]$tiles.Add(@($btnDrivers, "PILOTES", "Pilotes certifies pour ton materiel.", $cCyan))
     [void]$tiles.Add(@($btnDiag, "DIAGNOSTIC PC", "Ce qui freine ton PC, et quoi faire.", $cGreen))
     [void]$tiles.Add(@($btnPrioApps, "PRIORITE DES APPLIS", "La priorite de chaque logiciel ouvert.", $cYellow))
@@ -20375,7 +21067,7 @@ function Build-GBLayoutNexus {
     [void]$tiles.Add(@($btnRestoreAll, "TOUT RESTAURER", "PC comme avant GameBoost. Clic droit : options.", $cRed))
     # Rangement par famille, une couleur par famille : jeu (bleu), materiel (vert), Windows (violet), GameBoost (jaune)
     $famOrder = @('MES PARTIES', 'PRIORITE DES APPLIS', 'LANCEMENTS LIES', 'ECRANS', 'CLAVIER', 'SON', 'TEMPERATURES', 'PILOTES',
-                  'CONFIG WINDOWS', 'DESINSTALLATION PROFONDE', 'DIAGNOSTIC PC', 'RACCOURCIS CLAVIER', 'RAPPORT POUR CLAUDE', 'COPIER LES SPECS', 'OUVRIR LES LOGS', 'TOUT RESTAURER')
+                  'CONFIG WINDOWS', "LIBERER DE L'ESPACE", 'DIAGNOSTIC PC', 'RACCOURCIS CLAVIER', 'RAPPORT POUR CLAUDE', 'COPIER LES SPECS', 'OUVRIR LES LOGS', 'TOUT RESTAURER')
     $famColor = @($cCyan, $cCyan, $cCyan, $cGreen, $cGreen, $cGreen, $cGreen, $cGreen, $cViolet, $cViolet, $cViolet, $cYellow, $cYellow, $cYellow, $cYellow, $cRed)
     $sorted = New-Object System.Collections.ArrayList
     foreach ($name in $famOrder) { foreach ($t0 in $tiles) { if ([string]$t0[1] -eq $name) { $t0[3] = $famColor[[array]::IndexOf($famOrder, $name)]; [void]$sorted.Add($t0) } } }
@@ -21725,7 +22417,7 @@ function Build-GBLayoutArena {
         @($btnDrivers, "PILOTES", "Pilotes certifies.", $cCyan),
         @($btnDiag, "DIAGNOSTIC", "Ce qui freine ton PC.", $A.Green),
         @($btnPrioApps, "PRIORITES", "Priorite des logiciels.", $A.Yellow),
-        @($btnUninst, "DESINSTALLER", "Programme + ses restes.", $A.Yellow),
+        @($btnUninst, "ESPACE DISQUE", "Programmes, fichiers, temp.", $A.Yellow),
         @('screens', "ECRANS", "Eteindre, rallumer.", $A.Violet),
         @('links', "LANCEMENTS LIES", "Deux .exe ensemble.", $cCyan),
         @('keys', "RACCOURCIS", "Touches des actions.", $A.Accent),
@@ -21739,7 +22431,7 @@ function Build-GBLayoutArena {
         @($btnRestoreAll, "TOUT RESTAURER", "PC comme avant. Clic droit.", $A.Red)
     )
     # Rangement par famille, une couleur par famille : jeu, materiel, Windows, GameBoost
-    $famOrder = @('MES PARTIES', 'PRIORITES', 'LANCEMENTS LIES', 'ECRANS', 'CLAVIER', 'SON', 'CAPTEURS', 'PILOTES', 'CONFIG WINDOWS', 'DESINSTALLER', 'DIAGNOSTIC',
+    $famOrder = @('MES PARTIES', 'PRIORITES', 'LANCEMENTS LIES', 'ECRANS', 'CLAVIER', 'SON', 'CAPTEURS', 'PILOTES', 'CONFIG WINDOWS', 'ESPACE DISQUE', 'DIAGNOSTIC',
                   'RACCOURCIS', 'MODELE', 'RAPPORT CLAUDE', 'COPIER LES SPECS', 'LOGS', 'TOUT RESTAURER')
     $famColor = @($cCyan, $cCyan, $cCyan, $A.Green, $A.Green, $A.Green, $A.Green, $A.Green, $A.Violet, $A.Violet, $A.Violet, $A.Yellow, $A.Yellow, $A.Yellow, $A.Yellow, $A.Yellow, $A.Red)
     $sorted = New-Object System.Collections.ArrayList
