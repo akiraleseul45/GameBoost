@@ -2457,6 +2457,36 @@ function Invoke-GBStartHooks {
     for ($i = 0; $i -lt $Script:StartHooks.Count; $i++) { [void](Invoke-GBHookSafe ('demarrage#' + $i) $Script:StartHooks[$i] $null) }
 }
 # Journal sans repetition : un probleme est note quand il apparait ou change, et son retour a la normale une fois
+# --- Memoire de GameBoost lui-meme ----------------------------------------------------------
+# Le moteur PowerShell et le script gardent ~150 Mo de memoire reservee, mais presque tout dort quand la fenetre est
+# cachee ou pendant une partie. On rend alors la memoire physique a Windows (donc au jeu) : objets .NET inutiles
+# ramasses, puis pages rendues (EmptyWorkingSet). Elles reviennent seules, a la demande, si GameBoost en a besoin.
+$Script:SelfTrimAt = [datetime]::MinValue
+function Invoke-GBSelfTrim {
+    try {
+        [GC]::Collect(); [GC]::WaitForPendingFinalizers(); [GC]::Collect()
+        if ($form.Visible -and -not $Script:Boosted) { return }   # fenetre ouverte : on garde les pages (reactivite)
+        $me = [System.Diagnostics.Process]::GetCurrentProcess()
+        try { [void][GBNative]::EmptyWorkingSet($me.Handle) } finally { $me.Dispose() }
+        $Script:SelfTrimAt = Get-Date
+    } catch {}
+}
+# Plus tard (animations finies, fenetres fermees) ; plusieurs demandes rapprochees = un seul nettoyage
+function Request-GBSelfTrim([int]$ms = 2500) {
+    if ($Script:Closing) { return }
+    if (-not $Script:SelfTrimT) {
+        $Script:SelfTrimT = New-Object System.Windows.Forms.Timer
+        $Script:SelfTrimT.Add_Tick({ $Script:SelfTrimT.Stop(); Invoke-GBSelfTrim })
+    }
+    $Script:SelfTrimT.Stop(); $Script:SelfTrimT.Interval = [math]::Max(100, $ms); $Script:SelfTrimT.Start()
+}
+# Chaque minute : la memoire remonte un peu avec les mesures ; on la rend toutes les 2 min en jeu, 5 min fenetre cachee
+function Invoke-GBSelfTrimTick {
+    if ($form.Visible -and -not $Script:Boosted) { return }
+    $lim = $(if ($Script:Boosted) { 2 } else { 5 })
+    if (((Get-Date) - $Script:SelfTrimAt).TotalMinutes -ge $lim -and [Environment]::WorkingSet -gt 40MB) { Invoke-GBSelfTrim }
+}
+
 function Invoke-GBMinuteChecks {
     foreach ($k in @($Script:MinuteChecks.Keys)) {
         $txt = ""
@@ -6108,6 +6138,7 @@ function New-GBDialog($title, $w, $h) {
     $d.BackColor = $cBg; $d.ForeColor = $cText; $d.Font = $fontUI; $d.ShowInTaskbar = $false
     if ($form.Icon) { $d.Icon = $form.Icon }
     Set-GBDarkWindow $d
+    $d.Add_FormClosed({ Request-GBSelfTrim 1500 })   # (listes, icones et donnees de la fenetre ramassees)
     return $d
 }
 function Add-DlgLabel($d, $t, $x, $y, $w, $h, $font = $fontUI, $color = $cText) {
@@ -18219,6 +18250,8 @@ $tray.Add_MouseClick({ param($s, $e) if ($e.Button -eq [System.Windows.Forms.Mou
 $Script:OpeningFront = (-not $Minimized)
 # Taille normale de la fenetre, retenue pour la retablir apres une reduction (voir Show-GBMainFront)
 $form.Add_Resize({ if ($form.WindowState -eq "Normal" -and $form.Width -ge 400 -and $form.Height -ge 300) { $Script:FormNormalSize = $form.Size } })
+# Fenetre cachee (croix, reduction, icone, demarrage avec Windows) : memoire rendue quelques secondes apres
+$form.Add_VisibleChanged({ if (-not $form.Visible) { Request-GBSelfTrim 3000 } })
 $form.Add_Resize({
     if ($form.WindowState -ne "Minimized") { return }
     if ($Script:OpeningFront) { return }   # ouverture : la fenetre doit s'afficher, pas partir pres de l'horloge
@@ -20167,7 +20200,7 @@ function Start-GBShellTimers {
     if ($Script:MinuteTimer) { return }
     $Script:MinuteTimer = New-Object System.Windows.Forms.Timer
     $Script:MinuteTimer.Interval = 60000
-    $Script:MinuteTimer.Add_Tick({ if ($Script:Closing) { return }; try { Invoke-GBMinuteChecks } catch {} })
+    $Script:MinuteTimer.Add_Tick({ if ($Script:Closing) { return }; try { Invoke-GBMinuteChecks } catch {}; try { Invoke-GBSelfTrimTick } catch {} })
     $Script:MinuteTimer.Start()
     $Script:StartHookTimer = New-Object System.Windows.Forms.Timer
     $Script:StartHookTimer.Interval = 700
